@@ -15,7 +15,7 @@ use crate::saved::Saved;
 
 const UNDELIVERED_ALERT_MAX_AGE: SignedDuration = SignedDuration::from_hours(6);
 const SHORTEST_RETRY: SignedDuration = SignedDuration::from_secs(10);
-const PAUSE_BEFORE_A_HIDDEN_PUSH: SignedDuration = SignedDuration::from_secs(45);
+const PAUSE_BEFORE_A_HIDDEN_PUSH: SignedDuration = SignedDuration::from_secs(35);
 const LONGEST_RENEWAL: Duration = Duration::from_secs(15);
 const ALERT_ABOUT_THE_NOTIFIER: &str = "notifier";
 const HISTORY_MAX_ALERTS: usize = 200;
@@ -488,8 +488,9 @@ impl<Service: PushService> Alerts<Service> {
         self.queue().renewals_end_by.insert(phone.clone(), ends_by);
     }
 
-    pub fn end_renewal(&self, replaced: &Endpoint, renewed: &Endpoint) {
+    pub fn end_renewal(&self, replaced: &Endpoint, renewed: &Endpoint, now: Timestamp) {
         let mut queue = self.queue();
+        queue.last_push_at = now;
         queue.renewals_end_by.remove(replaced);
         for delivery in &mut queue.outbox {
             if delivery.phone == *replaced {
@@ -554,6 +555,8 @@ impl<Service: PushService> Alerts<Service> {
                     .send_hidden(&delivery.phone, push, now)
                     .map(|wait| self.expect_renewal(&delivery.phone, wait, clock())),
             };
+            let answered_at = clock();
+            self.queue().last_push_at = answered_at;
             match sent {
                 Ok(()) => {}
                 Err(PushError::Refused(reason)) => {
@@ -569,7 +572,7 @@ impl<Service: PushService> Alerts<Service> {
                     let after = after.max(SHORTEST_RETRY);
                     eprintln!("{reason}; trying again in {}s", after.as_secs());
                     let mut queue = self.queue();
-                    queue.retry_at = Some(clock() + after);
+                    queue.retry_at = Some(answered_at + after);
                     queue.outbox.push_front(delivery);
                     return;
                 }
@@ -677,8 +680,8 @@ mod tests {
         alerts.service.sent.take();
 
         let threads = [unread, read];
-        assert!(alerts.check(&threads, 144).is_empty());
-        assert_eq!(alerts.check(&threads, 145), ["close 2 on iphone, 1 unread"]);
+        assert!(alerts.check(&threads, 134).is_empty());
+        assert_eq!(alerts.check(&threads, 135), ["close 2 on iphone, 1 unread"]);
         assert!(alerts.check(&threads, 1000).is_empty());
     }
 
@@ -690,8 +693,32 @@ mod tests {
         let after = Alerts::new(TwoPhones::default(), record, at(200));
 
         let read = [watched("thread", Some(at(210)))];
-        assert!(after.check(&read, 244).is_empty());
-        assert_eq!(after.check(&read, 245), ["close 1 on iphone, 0 unread"]);
+        assert!(after.check(&read, 234).is_empty());
+        assert_eq!(after.check(&read, 235), ["close 1 on iphone, 0 unread"]);
+    }
+
+    #[test]
+    fn pause_before_the_next_hidden_push_starts_when_the_phone_has_renewed() {
+        let alerts = alerts_at(0);
+        for id in ["first", "second"] {
+            alerts.queue_notice(&finished_at(100), &watched(id, None), at(100));
+        }
+        alerts.deliver(|| at(100));
+        alerts.service.sent.take();
+
+        let first_read = [watched("first", Some(at(150))), watched("second", None)];
+        assert_eq!(
+            alerts.check(&first_read, 150),
+            ["close 1 on iphone, 1 unread"]
+        );
+        let iphone = "iphone".to_owned();
+        alerts.end_renewal(&iphone, &iphone, at(162));
+        let both_read = ["first", "second"].map(|id| watched(id, Some(at(170))));
+        assert!(alerts.check(&both_read, 196).is_empty());
+        assert_eq!(
+            alerts.check(&both_read, 197),
+            ["close 2 on iphone, 0 unread"]
+        );
     }
 
     #[test]
@@ -705,7 +732,7 @@ mod tests {
         let iphone = "iphone".to_owned();
         alerts.expect_renewal(&iphone, Duration::from_secs(30), at(100));
         assert_eq!(queue(110), ["1 to ipad, unread 1"]);
-        alerts.end_renewal(&iphone, &"renewed".to_owned());
+        alerts.end_renewal(&iphone, &"renewed".to_owned(), at(111));
         alerts.deliver(|| at(111));
         assert_eq!(alerts.service.sent.take(), ["1 to renewed, unread 1"]);
 

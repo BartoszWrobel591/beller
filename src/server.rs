@@ -236,7 +236,8 @@ async fn renew(State(app): State<Arc<App>>, Json(renewal): Json<Renewal>) -> Ans
     let phone = checked(renewal.phone)?;
     let endpoint = phone.endpoint().as_str().to_owned();
     app.to_phones.phones.renew(&renewal.replaces, phone)?;
-    app.alerts.end_renewal(&renewal.replaces, &endpoint);
+    let now = Timestamp::now();
+    app.alerts.end_renewal(&renewal.replaces, &endpoint, now);
     eprintln!("a phone renewed its subscription");
     Ok(Json(json!({})))
 }
