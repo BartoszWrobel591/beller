@@ -3,14 +3,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use anyhow::{Context, Error};
+use aws_lc_rs::digest::{SHA256, digest};
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderName, X_CONTENT_TYPE_OPTIONS};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_TYPE, ETAG, HOST, HeaderName, IF_NONE_MATCH, X_CONTENT_TYPE_OPTIONS,
+};
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{Next, from_fn, map_response};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -68,11 +73,8 @@ pub struct App {
 }
 
 impl App {
-    pub fn publish(&self, record: &Record, problem: Option<String>) {
-        *self.board.lock().unwrap_or_else(PoisonError::into_inner) = Board {
-            record: record.clone(),
-            problem,
-        };
+    pub fn publish(&self, record: Record, problem: Option<String>) {
+        *self.board.lock().unwrap_or_else(PoisonError::into_inner) = Board { record, problem };
     }
 }
 
@@ -178,14 +180,25 @@ async fn key(State(app): State<Arc<App>>) -> Json<Value> {
     Json(json!({ "publicKey": app.to_phones.phones.keys().public_key }))
 }
 
-async fn alerts(State(app): State<Arc<App>>) -> Json<Value> {
+async fn alerts(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let list = alert_list(&app).to_string();
+    let hash = digest(&SHA256, list.as_bytes());
+    let tag = format!("\"{}\"", URL_SAFE_NO_PAD.encode(hash));
+    if header(&headers, IF_NONE_MATCH) == tag {
+        return (StatusCode::NOT_MODIFIED, [(ETAG, tag)]).into_response();
+    }
+    let described = [(CONTENT_TYPE, "application/json".to_owned()), (ETAG, tag)];
+    (described, list).into_response()
+}
+
+fn alert_list(app: &App) -> Value {
     let board = app.board.lock().unwrap_or_else(PoisonError::into_inner);
     let alerts: Vec<&Alert> = board.record.newest_first().collect();
-    Json(json!({
+    json!({
         "alerts": alerts,
         "lastId": board.record.last_id(),
         "problem": board.problem,
-    }))
+    })
 }
 
 async fn subscribe(State(app): State<Arc<App>>, Json(phone): Json<UncheckedPhone>) -> Answer {
@@ -222,7 +235,7 @@ async fn send_test(State(app): State<Arc<App>>) -> Answer {
 mod tests {
     use super::*;
     use crate::phones::tests::no_phones;
-    use axum::body::Body;
+    use axum::body::{Body, to_bytes};
     use tower::ServiceExt;
 
     #[test]
@@ -249,5 +262,36 @@ mod tests {
         for foreign in ["attacker.example", "evil-ts.net", "pc.ts.net.evil.example"] {
             assert_eq!(status(foreign, "application/json"), 403, "{foreign}");
         }
+    }
+
+    #[test]
+    fn alert_list_the_phone_already_has_is_not_sent_again() {
+        let app = Arc::new(App {
+            to_phones: ToPhones::new(no_phones(), None).unwrap(),
+            board: Mutex::default(),
+        });
+        let routes = routes(Arc::clone(&app));
+        let runtime = runtime::Builder::new_current_thread().build().unwrap();
+        let ask = |known_tag: &str| {
+            let request = Request::get("/api/alerts")
+                .header(HOST, "localhost")
+                .header(IF_NONE_MATCH, known_tag)
+                .body(Body::empty())
+                .unwrap();
+            let answer = runtime.block_on(routes.clone().oneshot(request)).unwrap();
+            let tag = header(answer.headers(), ETAG).to_owned();
+            let status = answer.status().as_u16();
+            let body = runtime.block_on(to_bytes(answer.into_body(), usize::MAX));
+            (status, tag, body.unwrap().len())
+        };
+        let (status, tag, length) = ask("");
+        assert_eq!(status, 200);
+        assert!(length > 0);
+        assert_eq!(ask(&tag), (304, tag.clone(), 0));
+
+        app.publish(Record::default(), Some("a problem".into()));
+        let (status, new_tag, _) = ask(&tag);
+        assert_eq!(status, 200);
+        assert_ne!(new_tag, tag);
     }
 }

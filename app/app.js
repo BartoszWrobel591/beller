@@ -30,18 +30,23 @@ function sayBriefly(text) {
 
 class NoAnswer extends Error {}
 
+const NOT_MODIFIED = 304;
 const TAILSCALE_FOUND_NO_NOTIFIER = [502, 503, 504];
 
+const latestAnswers = new Map();
+
 async function callApi(path, body, waitMs = ANSWER_WAIT_MS) {
+  const latest = body ? undefined : latestAnswers.get(path);
   let response;
   let answer;
   try {
     response = await fetch(path, {
       method: body ? "POST" : "GET",
-      headers: body ? { "Content-Type": "application/json" } : {},
+      headers: { ...(body && { "Content-Type": "application/json" }), ...(latest && { "If-None-Match": latest.tag }) },
       body: body && JSON.stringify(body),
       signal: AbortSignal.timeout(waitMs),
     });
+    if (latest && response.status === NOT_MODIFIED) return latest.answer;
     answer = response.ok ? await response.json() : await response.json().catch(() => ({}));
   } catch {
     throw new NoAnswer("Can't reach your PC. Check that it's on and Tailscale is connected.");
@@ -50,6 +55,8 @@ async function callApi(path, body, waitMs = ANSWER_WAIT_MS) {
     throw new NoAnswer("Your PC is on, but Beller isn't answering. Check that it's running.");
   }
   if (!response.ok) throw new Error(answer.error ?? `Your PC answered with error ${response.status}.`);
+  const tag = response.headers.get("ETag");
+  if (tag) latestAnswers.set(path, { tag, answer });
   return answer;
 }
 

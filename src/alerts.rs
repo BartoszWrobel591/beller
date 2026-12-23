@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use serde::{Deserialize, Serialize};
@@ -248,107 +249,168 @@ struct Delivery {
     queued_at: Timestamp,
 }
 
-pub struct Alerts<Service: PushService> {
-    service: Service,
+struct Queue {
     record: Saved<Record>,
     outbox: VecDeque<Delivery>,
     retry_at: Option<Timestamp>,
 }
 
-impl<Service: PushService> Alerts<Service> {
-    pub fn new(service: Service, record: Saved<Record>) -> Self {
-        Self {
-            service,
-            record,
-            outbox: VecDeque::new(),
-            retry_at: None,
-        }
-    }
-
-    pub fn record(&self) -> &Record {
-        &self.record
-    }
-
-    pub fn queue_notice(&mut self, notice: &Notice, thread: &Thread, now: Timestamp) {
-        self.change_record(|record| record.add_about_a_thread(notice, thread));
-        self.queue_newest_for_every_phone(now);
-    }
-
-    pub fn queue_alert_about_the_notifier(&mut self, title: String, body: String, now: Timestamp) {
-        self.change_record(|record| record.add_about_the_notifier(title, body, now));
-        self.queue_newest_for_every_phone(now);
-    }
-
-    pub fn mark_seen_threads_as_read(&mut self, threads: &[Thread]) {
-        let still_unread = |alert: &Alert| {
-            threads.iter().any(|thread| {
-                alert.thread_id.as_ref() == Some(&thread.thread_id)
-                    && !thread.was_seen_since(alert.happened_at)
-            })
-        };
-        self.change_record(|record| record.mark_as_read(|alert| !still_unread(alert)));
-    }
-
+impl Queue {
     fn change_record(&mut self, change: impl FnOnce(&mut Record)) {
         if let Err(error) = self.record.change(change) {
             eprintln!("cannot remember the alerts: {error:#}");
         }
     }
 
-    fn queue_newest_for_every_phone(&mut self, now: Timestamp) {
-        let alert_id = self.record.last_id;
+    fn time_to_next_delivery(&self, now: Timestamp) -> Option<Duration> {
+        self.outbox.front()?;
+        let time_to_retry = self.retry_at.map(|retry_at| retry_at.duration_since(now));
+        let time_to_retry = time_to_retry.and_then(|time| Duration::try_from(time).ok());
+        Some(time_to_retry.unwrap_or_default())
+    }
+
+    fn take_next_delivery(&mut self, now: Timestamp) -> Option<(Delivery, Push)> {
+        if self.time_to_next_delivery(now)? > Duration::ZERO {
+            return None;
+        }
+        while let Some(delivery) = self.outbox.pop_front() {
+            if now.duration_since(delivery.queued_at) > UNDELIVERED_ALERT_MAX_AGE {
+                eprintln!("dropped an undelivered alert: too old to be useful");
+                continue;
+            }
+            if let Some(push) = self.record.push_for(delivery.alert_id) {
+                return Some((delivery, push));
+            }
+        }
+        None
+    }
+}
+
+pub struct Alerts<Service: PushService> {
+    service: Service,
+    queue: Mutex<Queue>,
+    alert_was_queued: Condvar,
+}
+
+impl<Service: PushService> Alerts<Service> {
+    pub fn new(service: Service, record: Saved<Record>) -> Self {
+        Self {
+            service,
+            queue: Mutex::new(Queue {
+                record,
+                outbox: VecDeque::new(),
+                retry_at: None,
+            }),
+            alert_was_queued: Condvar::new(),
+        }
+    }
+
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn record(&self) -> Record {
+        Record::clone(&self.queue().record)
+    }
+
+    pub fn queue_notice(&self, notice: &Notice, thread: &Thread, now: Timestamp) {
+        self.queue_for_every_phone(now, |record| record.add_about_a_thread(notice, thread));
+    }
+
+    pub fn queue_alert_about_the_notifier(&self, title: String, body: String, now: Timestamp) {
+        self.queue_for_every_phone(now, |record| {
+            record.add_about_the_notifier(title, body, now)
+        });
+    }
+
+    pub fn mark_seen_threads_as_read(&self, threads: &[Thread]) {
+        let still_unread = |alert: &Alert| {
+            threads.iter().any(|thread| {
+                alert.thread_id.as_ref() == Some(&thread.thread_id)
+                    && !thread.was_seen_since(alert.happened_at)
+            })
+        };
+        self.queue()
+            .change_record(|record| record.mark_as_read(|alert| !still_unread(alert)));
+    }
+
+    fn queue_for_every_phone(&self, now: Timestamp, add_alert: impl FnOnce(&mut Record)) {
         let phones = self.service.phones();
         if phones.is_empty() {
             eprintln!("no phone takes alerts yet: open the app on your iPhone to turn them on");
         }
-        self.outbox.extend(phones.into_iter().map(|phone| Delivery {
-            phone,
-            alert_id,
-            queued_at: now,
-        }));
+        let mut queue = self.queue();
+        queue.change_record(add_alert);
+        let alert_id = queue.record.last_id;
+        queue
+            .outbox
+            .extend(phones.into_iter().map(|phone| Delivery {
+                phone,
+                alert_id,
+                queued_at: now,
+            }));
+        self.alert_was_queued.notify_one();
     }
 
-    pub fn deliver(&mut self, now: Timestamp) {
-        if self.retry_at.is_some_and(|retry_at| now < retry_at) {
-            return;
+    pub fn keep_delivering(&self) -> ! {
+        loop {
+            self.wait_until_a_delivery_is_due();
+            self.deliver(Timestamp::now);
         }
-        while let Some(delivery) = self.outbox.front() {
-            if now.duration_since(delivery.queued_at) > UNDELIVERED_ALERT_MAX_AGE {
-                eprintln!("dropped an undelivered alert: too old to be useful");
-                self.outbox.pop_front();
-                continue;
-            }
-            let Some(push) = self.record.push_for(delivery.alert_id) else {
-                self.outbox.pop_front();
-                continue;
+    }
+
+    fn wait_until_a_delivery_is_due(&self) {
+        let mut queue = self.queue();
+        loop {
+            queue = match queue.time_to_next_delivery(Timestamp::now()) {
+                Some(Duration::ZERO) => return,
+                Some(time) => {
+                    let woken = self.alert_was_queued.wait_timeout(queue, time);
+                    woken.unwrap_or_else(PoisonError::into_inner).0
+                }
+                None => {
+                    let woken = self.alert_was_queued.wait(queue);
+                    woken.unwrap_or_else(PoisonError::into_inner)
+                }
+            };
+        }
+    }
+
+    fn deliver(&self, clock: impl Fn() -> Timestamp) {
+        loop {
+            let now = clock();
+            let Some((delivery, push)) = self.queue().take_next_delivery(now) else {
+                return;
             };
             match self.service.send(&delivery.phone, &push, now) {
-                Ok(()) => {
-                    self.outbox.pop_front();
-                }
+                Ok(()) => {}
                 Err(PushError::Refused(reason)) => {
                     eprintln!("could not send an alert: {reason}");
-                    self.outbox.pop_front();
                 }
                 Err(PushError::PhoneGone) => {
                     eprintln!("a phone no longer takes alerts, so it is forgotten");
-                    let gone = delivery.phone.clone();
-                    self.service.forget(&gone);
-                    self.outbox.retain(|queued| queued.phone != gone);
+                    self.service.forget(&delivery.phone);
+                    let is_for_another_phone = |queued: &Delivery| queued.phone != delivery.phone;
+                    self.queue().outbox.retain(is_for_another_phone);
                 }
                 Err(PushError::RetryLater { after, reason }) => {
                     let after = after.max(SHORTEST_RETRY);
                     eprintln!("{reason}; trying again in {}s", after.as_secs());
-                    self.retry_at = Some(now + after);
+                    let mut queue = self.queue();
+                    queue.retry_at = Some(clock() + after);
+                    queue.outbox.push_front(delivery);
                     return;
                 }
             }
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::thread;
 
     use super::*;
     use crate::engine::Kind;
@@ -384,7 +446,7 @@ mod tests {
         Timestamp::from_second(secs).unwrap()
     }
 
-    fn thread(id: &str, last_seen_at: Option<Timestamp>) -> Thread {
+    fn watched(id: &str, last_seen_at: Option<Timestamp>) -> Thread {
         Thread {
             thread_id: id.into(),
             last_seen_at,
@@ -394,7 +456,7 @@ mod tests {
 
     #[test]
     fn once_apple_is_back_each_phone_gets_only_the_latest_alert_of_threads_still_unread() {
-        let mut alerts = Alerts::new(
+        let alerts = Alerts::new(
             TwoPhones::default(),
             Saved::only_in_memory(Record::default()),
         );
@@ -405,23 +467,104 @@ mod tests {
         };
         *alerts.service.apple_is_unreachable.borrow_mut() = true;
         for id in ["seen", "archived", "unread", "unread"] {
-            alerts.queue_notice(&finished, &thread(id, None), at(100));
-            alerts.deliver(at(100));
+            alerts.queue_notice(&finished, &watched(id, None), at(100));
+            alerts.deliver(|| at(100));
         }
         *alerts.service.apple_is_unreachable.borrow_mut() = false;
         alerts.mark_seen_threads_as_read(&[
-            thread("seen", Some(at(100))),
-            thread("unread", Some(at(99))),
+            watched("seen", Some(at(100))),
+            watched("unread", Some(at(99))),
         ]);
 
-        alerts.deliver(at(129));
+        alerts.deliver(|| at(129));
         assert!(alerts.service.sent.borrow().is_empty());
-        alerts.deliver(at(130));
-        alerts.deliver(at(135));
+        alerts.deliver(|| at(130));
+        alerts.deliver(|| at(135));
         assert_eq!(
             alerts.service.sent.take(),
             ["4 to iphone, unread 4", "4 to ipad, unread 4"]
         );
         assert_eq!(alerts.record().newest_first().count(), 4);
+    }
+
+    #[test]
+    fn pause_after_a_failure_starts_when_the_failure_is_known() {
+        let alerts = Alerts::new(
+            TwoPhones::default(),
+            Saved::only_in_memory(Record::default()),
+        );
+        alerts.queue_alert_about_the_notifier("title".into(), "body".into(), at(100));
+        *alerts.service.apple_is_unreachable.borrow_mut() = true;
+        let looks_at_the_clock = Cell::new(0);
+        alerts.deliver(|| {
+            let twenty_seconds_apart = 100 + 20 * looks_at_the_clock.get();
+            looks_at_the_clock.set(looks_at_the_clock.get() + 1);
+            at(twenty_seconds_apart)
+        });
+        *alerts.service.apple_is_unreachable.borrow_mut() = false;
+
+        alerts.deliver(|| at(149));
+        assert!(alerts.service.sent.borrow().is_empty());
+        alerts.deliver(|| at(150));
+        assert_eq!(alerts.service.sent.borrow().len(), 2);
+    }
+
+    const LONGER_THAN_ANY_STEP_OF_A_TEST: Duration = Duration::from_secs(10);
+
+    struct SlowApple {
+        started: Sender<String>,
+        may_finish: Mutex<Receiver<()>>,
+    }
+
+    impl PushService for SlowApple {
+        fn phones(&self) -> Vec<Endpoint> {
+            vec!["iphone".into()]
+        }
+
+        fn send(&self, _phone: &Endpoint, push: &Push, _now: Timestamp) -> Result<(), PushError> {
+            self.started.send(push.tag.clone()).unwrap();
+            let may_finish = self.may_finish.lock().unwrap();
+            may_finish
+                .recv_timeout(LONGER_THAN_ANY_STEP_OF_A_TEST)
+                .unwrap();
+            Ok(())
+        }
+
+        fn forget(&self, _phone: &Endpoint) {}
+    }
+
+    #[test]
+    fn checks_go_on_while_an_alert_is_being_sent() {
+        let (started, sends) = channel();
+        let (finish, may_finish) = channel();
+        let service = SlowApple {
+            started,
+            may_finish: Mutex::new(may_finish),
+        };
+        let alerts = Arc::new(Alerts::new(
+            service,
+            Saved::only_in_memory(Record::default()),
+        ));
+        let delivering = Arc::clone(&alerts);
+        thread::spawn(move || delivering.keep_delivering());
+        let next_send = || sends.recv_timeout(LONGER_THAN_ANY_STEP_OF_A_TEST);
+        let finished = |id| {
+            let now = Timestamp::now();
+            let notice = Notice {
+                kind: Kind::Finished,
+                work_duration: None,
+                happened_at: now,
+            };
+            alerts.queue_notice(&notice, &watched(id, None), now);
+        };
+
+        finished("first");
+        assert_eq!(next_send().as_deref(), Ok("1"));
+        finished("read-before-its-turn");
+        finished("still-unread");
+        alerts.mark_seen_threads_as_read(&[watched("still-unread", None)]);
+        finish.send(()).unwrap();
+        assert_eq!(next_send().as_deref(), Ok("3"));
+        finish.send(()).unwrap();
     }
 }

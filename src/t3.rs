@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -61,6 +63,7 @@ thread_facts AS (
     (SELECT coalesce(json_extract(card.payload_json, '$.startedAt'), card.updated_at) || ' ' || card.turn_item_id
       FROM orchestration_v2_projection_turn_items card
       WHERE card.thread_id = t.thread_id AND card.status = 'waiting'
+        AND card.type IN ('secret_request', 'link_request')
         AND ((card.type = 'secret_request' AND EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_runs run_of_card
                 WHERE run_of_card.run_id = card.run_id
@@ -103,18 +106,18 @@ thread_status AS (
   LEFT JOIN orchestration_v2_projection_runs presented_run
     ON presented_run.run_id = facts.latest_presented_run_id
 ),
-thread_family(thread_id, top_level_thread_id, nesting_depth) AS (
-  SELECT thread_id, thread_id, 0 FROM thread_status
-  WHERE relationship_to_parent IS NOT 'subagent' AND NOT is_side_chat
+thread_ancestors(thread_id, ancestor_thread_id, levels_up) AS (
+  SELECT thread_id, parent_thread_id, 1 FROM thread_facts
+  WHERE relationship_to_parent IS 'subagent' OR is_side_chat
   UNION ALL
-  SELECT child.thread_id, parent.top_level_thread_id, parent.nesting_depth + 1
-  FROM thread_family parent
-  JOIN thread_status child ON child.parent_thread_id = parent.thread_id
-  WHERE (child.relationship_to_parent IS 'subagent' OR child.is_side_chat)
-    AND parent.nesting_depth < 16
+  SELECT descendant.thread_id, ancestor.parent_thread_id, descendant.levels_up + 1
+  FROM thread_ancestors descendant
+  JOIN thread_facts ancestor ON ancestor.thread_id = descendant.ancestor_thread_id
+  WHERE (ancestor.relationship_to_parent IS 'subagent' OR ancestor.is_side_chat)
+    AND descendant.levels_up < 16
 ),
-child_user_requests AS (
-  SELECT family.top_level_thread_id, child.thread_id, child.updated_at,
+child_user_requests AS MATERIALIZED (
+  SELECT family.ancestor_thread_id, child.thread_id, child.updated_at,
     CASE
       WHEN NOT child.is_t3_subagent THEN child.user_only_task_while_run_rests
       WHEN child.pending_approval IS NULL
@@ -122,9 +125,9 @@ child_user_requests AS (
       WHEN child.active_run_status IS NOT NULL THEN child.pending_approval
       ELSE child.user_only_task_while_run_rests
     END AS user_request
-  FROM thread_family family
-  JOIN thread_status child ON child.thread_id = family.thread_id
-  WHERE family.nesting_depth > 0 AND NOT child.is_deleted_or_archived
+  FROM thread_ancestors family
+  CROSS JOIN thread_status child ON child.thread_id = family.thread_id
+  WHERE NOT child.is_deleted_or_archived
     AND (child.is_t3_subagent OR child.is_side_chat)
 )
 SELECT
@@ -143,7 +146,7 @@ SELECT
     thread.waiting_card,
     thread.user_only_task_while_run_rests,
     (SELECT child.user_request FROM child_user_requests child
-      WHERE child.top_level_thread_id = thread.thread_id AND child.user_request IS NOT NULL
+      WHERE child.ancestor_thread_id = thread.thread_id AND child.user_request IS NOT NULL
       ORDER BY child.updated_at DESC, child.thread_id DESC LIMIT 1)
   ) AS asked_at_and_pending_request_id,
   EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items work
@@ -196,6 +199,50 @@ pub struct Reading {
 pub struct T3Database {
     path: PathBuf,
     environment_id_for_links: Option<String>,
+    last_read: Option<LastRead>,
+}
+
+struct LastRead {
+    latest_commit: Option<CommitMark>,
+    reading: Reading,
+}
+
+const WAL_INDEX_HEADER_BYTES: usize = 48;
+const WAL_INDEX_VERSION: u32 = 3_007_000;
+
+#[derive(Debug, PartialEq, Eq)]
+struct CommitMark {
+    database_file: (u64, u64, u64, i64, i64),
+    wal_index_file: (u64, u64),
+    wal_index_header: [u8; WAL_INDEX_HEADER_BYTES],
+}
+
+impl CommitMark {
+    fn latest_in(database: &Path) -> Option<Self> {
+        let file = fs::metadata(database).ok()?;
+        let mut wal_index_path = database.as_os_str().to_owned();
+        wal_index_path.push("-shm");
+        let mut wal_index = File::open(wal_index_path).ok()?;
+        let wal_index_file = wal_index.metadata().ok()?;
+        let mut header_and_its_copy = [[0; WAL_INDEX_HEADER_BYTES]; 2];
+        wal_index
+            .read_exact(header_and_its_copy.as_flattened_mut())
+            .ok()?;
+        let [wal_index_header, copy] = header_and_its_copy;
+        let is_whole = wal_index_header == copy;
+        let is_known = wal_index_header.starts_with(&WAL_INDEX_VERSION.to_ne_bytes());
+        (is_whole && is_known).then(|| Self {
+            database_file: (
+                file.dev(),
+                file.ino(),
+                file.size(),
+                file.mtime(),
+                file.mtime_nsec(),
+            ),
+            wal_index_file: (wal_index_file.dev(), wal_index_file.ino()),
+            wal_index_header,
+        })
+    }
 }
 
 impl T3Database {
@@ -207,6 +254,7 @@ impl T3Database {
                 .map(|id| id.trim().to_owned())
                 .filter(|id| !id.is_empty()),
             path: t3_data.join("statev2.sqlite"),
+            last_read: None,
         }
     }
 
@@ -214,12 +262,27 @@ impl T3Database {
         &self.path
     }
 
-    pub fn read(&self) -> Result<Reading> {
+    pub fn read(&mut self) -> Result<&Reading> {
         ensure!(
             self.path.exists(),
             "{} does not exist. Is T3 Code installed on this computer, and has it been started once?",
             self.path.display()
         );
+        let latest_commit = CommitMark::latest_in(&self.path);
+        let still_current = |last_read: &LastRead| {
+            latest_commit.is_some() && last_read.latest_commit == latest_commit
+        };
+        let last_read = match self.last_read.take().filter(still_current) {
+            Some(last_read) => last_read,
+            None => LastRead {
+                reading: self.read_from_disk()?,
+                latest_commit,
+            },
+        };
+        Ok(&self.last_read.insert(last_read).reading)
+    }
+
+    fn read_from_disk(&self) -> Result<Reading> {
         let connection = open_read_only(&self.path)
             .with_context(|| format!("cannot open {}", self.path.display()))?;
         read_threads(&connection, self.environment_id_for_links.as_deref())
@@ -360,7 +423,10 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let connection = Connection::open_in_memory().unwrap();
+            Self::filling(Connection::open_in_memory().unwrap())
+        }
+
+        fn filling(connection: Connection) -> Self {
             connection
                 .execute_batch(TABLES_AS_T3_CODE_0_1_17_HAS_THEM)
                 .unwrap();
@@ -769,6 +835,23 @@ mod tests {
     }
 
     #[test]
+    fn background_work_of_a_grandchild_asks_through_the_top_thread_once_its_run_rests() {
+        let fixture = Fixture::new();
+        fixture
+            .thread("t1", NOTHING_SPECIAL)
+            .thread("child", T3_SUBAGENT_OF_T1)
+            .thread("grandchild", r#"{"creationSource":"mcp","lineage":{"parentThreadId":"child","relationshipToParent":"subagent"}}"#)
+            .run("grandchild", 1, "running")
+            .background_tasks(
+                "grandchild",
+                r#"[{"taskId":"b","kind":"command","needsUserAction":true}]"#,
+            );
+        assert_eq!(fixture.asks(), None);
+        fixture.end_every_run("completed");
+        assert_eq!(fixture.asks().as_deref(), Some("task:b@"));
+    }
+
+    #[test]
     fn side_chat_asks_only_through_background_work() {
         let fixture = Fixture::new();
         fixture
@@ -1056,5 +1139,89 @@ mod tests {
                  DELETE FROM orchestration_v2_projection_messages",
             );
         assert_eq!(fixture.only().thread_id, "kept");
+    }
+
+    struct DatabaseFile {
+        dir: PathBuf,
+        written_by_t3_code: Fixture,
+        read_by_us: T3Database,
+    }
+
+    impl DatabaseFile {
+        fn new(test: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("beller-{test}-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("statev2.sqlite");
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .pragma_update(None, "journal_mode", "wal")
+                .unwrap();
+            Self {
+                dir,
+                written_by_t3_code: Fixture::filling(connection),
+                read_by_us: T3Database {
+                    path,
+                    environment_id_for_links: None,
+                    last_read: None,
+                },
+            }
+        }
+
+        fn threads(&mut self) -> usize {
+            self.read_by_us.read().unwrap().threads.len()
+        }
+
+        fn is_read_again(&mut self) -> bool {
+            let threads = self.threads();
+            assert_ne!(threads, 0);
+            let last_read = self.read_by_us.last_read.as_mut().unwrap();
+            last_read.reading.threads.clear();
+            self.threads() == threads
+        }
+    }
+
+    impl Drop for DatabaseFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn database_is_read_again_only_after_a_commit() {
+        let mut file = DatabaseFile::new("commits");
+        file.written_by_t3_code.thread("t1", NOTHING_SPECIAL);
+        assert!(!file.is_read_again());
+
+        file.written_by_t3_code.thread("t2", NOTHING_SPECIAL);
+        assert_eq!(file.threads(), 2);
+        let empties_the_wal = "PRAGMA wal_checkpoint(TRUNCATE)";
+        file.written_by_t3_code
+            .connection
+            .query_row(empties_the_wal, [], |_| Ok(()))
+            .unwrap();
+        file.written_by_t3_code.thread("t3", NOTHING_SPECIAL);
+        assert_eq!(file.threads(), 3);
+    }
+
+    #[test]
+    fn database_without_a_wal_is_read_every_time() {
+        let mut file = DatabaseFile::new("no-wal");
+        file.written_by_t3_code.thread("t1", NOTHING_SPECIAL);
+        file.written_by_t3_code
+            .connection
+            .pragma_update(None, "journal_mode", "delete")
+            .unwrap();
+        assert!(file.is_read_again());
+    }
+
+    #[test]
+    fn failed_read_is_tried_again_without_a_commit() {
+        let mut file = DatabaseFile::new("failure");
+        file.written_by_t3_code
+            .thread("t1", NOTHING_SPECIAL)
+            .run("t1", 1, "a new status");
+        for _ in 0..2 {
+            assert!(file.read_by_us.read().is_err());
+        }
     }
 }
