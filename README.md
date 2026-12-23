@@ -59,6 +59,7 @@ Beller reads T3 Code's database, which can change with any update. If it can no 
 - Alerts reach the phone through Apple, so they arrive without Tailscale. Opening the app needs Tailscale.
 - Alerts contain the project, the thread title and how long the work ran, but no conversation text.
 - After you read a thread, its alert and the number on the icon stay until the next alert arrives or you open the app.
+- The app opens from a copy on the phone. After an update of Beller, the new version of the app shows the second time you open it.
 - Any device in your Tailscale network that can reach the app can see the list and turn on alerts.
 - Keep `~/.local/state/beller/phones.json` private. Whoever has it can send alerts to your phone. If it leaks, delete it, restart Beller, and add the app to the Home Screen again.
 

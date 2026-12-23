@@ -1,44 +1,28 @@
 const SHELL_CACHE = "app-shell";
 const SHELL_FILES = ["/", "/app.js", "/manifest.webmanifest", "/icon-180.png"];
-const NETWORK_WAIT_MS = 4000;
+const LAST_FILE_THE_PAGE_LOADS = "/app.js";
 
-self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches
-      .open(SHELL_CACHE)
-      .then((cache) => cache.addAll(SHELL_FILES))
-      .then(() => self.skipWaiting()),
-  );
-});
+async function saveShell() {
+  const cache = await caches.open(SHELL_CACHE);
+  await cache.addAll(SHELL_FILES);
+}
+
+self.addEventListener("install", (event) => event.waitUntil(saveShell().then(() => self.skipWaiting())));
 
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
 
-async function fromNetworkElseSaved(request) {
-  const path = new URL(request.url).pathname;
-  let response;
-  let failure;
-  try {
-    response = await fetch(request, { signal: AbortSignal.timeout(NETWORK_WAIT_MS) });
-    if (response.ok && SHELL_FILES.includes(path)) {
-      const copy = response.clone();
-      await caches.open(SHELL_CACHE).then((cache) => cache.put(path, copy));
-    }
-    if (response.ok) return response;
-  } catch (error) {
-    failure = error;
-  }
-  const saved = await caches.match(path);
-  if (saved) return saved;
-  if (failure) throw failure;
-  return response;
+async function savedElseFromNetwork(request) {
+  const saved = await caches.match(new URL(request.url).pathname);
+  return saved ?? fetch(request);
 }
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   const isPageFile = url.origin === location.origin && !url.pathname.startsWith("/api/");
-  if (event.request.method === "GET" && isPageFile) {
-    event.respondWith(fromNetworkElseSaved(event.request));
-  }
+  if (event.request.method !== "GET" || !isPageFile) return;
+  const answer = savedElseFromNetwork(event.request);
+  event.respondWith(answer);
+  if (url.pathname === LAST_FILE_THE_PAGE_LOADS) event.waitUntil(answer.then(saveShell).catch(() => {}));
 });
 
 async function closeReadAlerts({ unread, lastId }) {

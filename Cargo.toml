@@ -22,3 +22,6 @@ ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
+
+[profile.release]
+strip = true

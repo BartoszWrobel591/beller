@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use jiff::{SignedDuration, Timestamp};
 
 use alerts::{Alerts, PushService, Record, Terminal, ToPhones};
@@ -153,11 +153,14 @@ fn dry_run() -> Result<()> {
     watch_threads(Alerts::new(Terminal, nothing_saved), None)
 }
 
-fn watch_threads<Service: PushService>(
-    mut alerts: Alerts<Service>,
+fn watch_threads<Service: PushService + Send + Sync + 'static>(
+    alerts: Alerts<Service>,
     app: Option<&App>,
 ) -> Result<()> {
-    let t3 = T3Database::new();
+    let alerts = Arc::new(alerts);
+    let delivering = Arc::clone(&alerts);
+    let delivery = thread::spawn(move || delivering.keep_delivering());
+    let mut t3 = T3Database::new();
     eprintln!("watching {}", t3.path().display());
 
     let mut watch = Watch::default();
@@ -168,6 +171,7 @@ fn watch_threads<Service: PushService>(
     loop {
         let check_started = Instant::now();
         let now = Timestamp::now();
+        let mut held_until = None;
 
         match t3.read() {
             Ok(Reading {
@@ -186,16 +190,17 @@ fn watch_threads<Service: PushService>(
                 read_health = ReadHealth::Good;
                 last_logged_read_error.clear();
                 for name in unknown_names {
-                    let warning = unknown_name_warning(&name);
-                    if logged_unknown_names.insert(name) {
-                        eprintln!("{warning}");
+                    if !logged_unknown_names.contains(name) {
+                        eprintln!("{}", unknown_name_warning(name));
+                        logged_unknown_names.insert(name.clone());
                     }
                 }
-                for (notice, thread) in watch.check(&threads, now) {
+                for (notice, thread) in watch.check(threads, now) {
                     eprintln!("{:?}: {} / {}", notice.kind, thread.project, thread.title);
                     alerts.queue_notice(&notice, thread, now);
                 }
-                alerts.mark_seen_threads_as_read(&threads);
+                alerts.mark_seen_threads_as_read(threads);
+                held_until = watch.held_until();
             }
             Err(error) => {
                 let reason = format!("{error:#}");
@@ -214,9 +219,18 @@ fn watch_threads<Service: PushService>(
         if let Some(app) = app {
             app.publish(alerts.record(), read_health.problem().map(str::to_owned));
         }
-        alerts.deliver(now);
-        thread::sleep(CHECK_INTERVAL.saturating_sub(check_started.elapsed()));
+        ensure!(!delivery.is_finished(), "alerts are no longer delivered");
+        let time_to_next_check = CHECK_INTERVAL.saturating_sub(check_started.elapsed());
+        thread::sleep(match held_until {
+            Some(held_until) => time_to_next_check.min(time_until(held_until)),
+            None => time_to_next_check,
+        });
     }
+}
+
+fn time_until(moment: Timestamp) -> Duration {
+    let time = moment.duration_since(Timestamp::now());
+    Duration::try_from(time).unwrap_or_default()
 }
 
 fn app_answers(port: u16) -> bool {
@@ -251,7 +265,7 @@ fn print_check_report() -> Result<()> {
         Ok(_) => println!("Phones:    none yet; open the app on your iPhone to turn alerts on"),
         Err(error) => println!("Phones:    {error:#}"),
     }
-    let t3 = T3Database::new();
+    let mut t3 = T3Database::new();
     println!("Database:  {}", t3.path().display());
     match t3.version() {
         Some(version) => {
@@ -264,7 +278,7 @@ fn print_check_report() -> Result<()> {
         unknown_names,
     } = t3.read().context("T3 Code's data cannot be read")?;
     println!("Data:      readable, {} threads watched", threads.len());
-    for name in &unknown_names {
+    for name in unknown_names {
         println!("Warning:   {}", unknown_name_warning(name));
     }
 

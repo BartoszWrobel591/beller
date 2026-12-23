@@ -15,17 +15,19 @@
 | Badge | The number on the app's icon: how many threads are unread. It changes when an alert arrives or the app opens. |
 | Baseline read | The first successful read after a start or after an outage. It records what exists and announces nothing. |
 | Card | A secret prompt or sign-in link shown in the thread. A secret card asks while its run is active; a sign-in link asks until a later run completes or the user writes again. |
-| Check | One pass of the loop: read the database, apply the rules, forget read alerts and deliver new ones. |
+| Check | One pass of the loop: read the database, apply the rules, forget read alerts and queue new ones. It runs every second, and also as soon as a held notice is due. |
 | Child user request | What a subagent or side chat needs from the user. A subagent's plain questions go to the agent that started it, so they do not count. |
+| Commit mark | What changes with every commit to T3 Code's database: the header of its WAL index, which SQLite itself compares, and which files it belongs to. It is taken before a read, while no connection is open. While it stays the same, the last reading is used again. Without a WAL there is no mark, and every check reads. |
 | Completed silently | The run completed with nothing to announce: the user stopped it, or it was a scheduled check that said nothing. |
 | Contract | What the notifier relies on in T3 Code's database: the tables and columns it reads, the fields that must be there and their types, the values it knows, and the rows that belong together. |
 | Contract violation | Data that no longer matches the contract. The read fails with a short reason instead of guessing. |
 | Current run | The active run if there is one, otherwise the presented run. Its status is the thread's status. |
 | Default settings | The settings file written the first time the program runs, with its explanations for the user. A setting missing from the user's file is taken from it. |
-| Delivery | One alert on its way to one phone. Deliveries wait in the outbox, oldest first. |
+| Delivery | One alert on its way to one phone. Deliveries wait in the outbox, oldest first, and are sent on a thread of their own, so a slow answer from Apple does not hold up the checks. |
 | Handled end | The end of the latest run that was announced, seen or left out. Only a run that ended later is news. |
 | Handled request | A user request that was announced, or seen before it had to be. It is not announced again while it is pending. |
 | Happened at | When the thing a notice tells about took place. The thread is read once it was last seen at or after this time. |
+| Held until | When a notice that waits for a report is due, because the report has had time to arrive. |
 | Held work | Ended work that is not announced yet because of background work. Seeing the thread during that time does not count as seeing it done. |
 | History | The last 200 alerts, including those about the notifier. The unread alerts are the ones in it still marked unread, and those are never dropped. |
 | Idle | The status of a thread that has no run at all. |
@@ -48,13 +50,14 @@
 | Refused | Apple rejected the alert and would again. The delivery is dropped. |
 | Replaces undelivered | What makes a newer alert replace one Apple still holds for an offline phone: the thread, sent as a short hash. |
 | Report | T3 Code telling its server that a thread is open in front of the user. It comes at once when a run ends, otherwise at most once a minute. |
-| Retry later | Apple could not be reached or asked to slow down. The delivery stays in the outbox. |
+| Retry later | Apple could not be reached or asked to slow down. The delivery stays in the outbox, and the pause starts when the failure is known. |
 | Run | One turn of work in a thread, started by a message. A thread has a list of runs. |
 | Run end | How a run ended: completed, completed silently, failed, or stopped by the user (interrupted, cancelled or rolled back). |
 | Run state | What the rules need to know about a run: it is underway, or it ended in one of the run ends at a known time. |
 | Run status | T3 Code's word for where a run is: preparing, queued, starting, running, waiting, completed, failed, interrupted, cancelled or rolled back. |
 | Runtime request | Something an agent asks T3 Code for while it runs. Pending ones wait on a person, except a refresh of sign-in credentials. |
 | Saved value | Something kept in memory and in a file. It can only be changed in a way that also writes the file. |
+| Shell | The files the app needs to open. The phone keeps a copy, opens the app from it at once and then replaces the whole copy in the background. |
 | Side chat | A chat opened beside a thread. Like a subagent, it has no notifications of its own. |
 | Signing keys | The key pair this machine signs its requests to Apple with. Phones accept alerts only from the public key they subscribed with. |
 | T3 subagent | A thread an agent started through T3 Code to do part of its work. |
