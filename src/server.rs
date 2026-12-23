@@ -1,0 +1,253 @@
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+
+use anyhow::{Context, Error};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderName, X_CONTENT_TYPE_OPTIONS};
+use axum::http::uri::Authority;
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{Next, from_fn, map_response};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use jiff::Timestamp;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::runtime;
+use tokio::task::spawn_blocking;
+
+use crate::alerts::{Alert, Record, ToPhones, send_test_alert};
+use crate::phones::{Phone, UncheckedPhone};
+
+const MAX_BODY_BYTES: usize = 10_000;
+
+const PAGES: [(&str, &str, &[u8]); 6] = [
+    (
+        "/",
+        "text/html; charset=utf-8",
+        include_bytes!("../app/index.html"),
+    ),
+    (
+        "/app.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../app/app.js"),
+    ),
+    (
+        "/sw.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../app/sw.js"),
+    ),
+    (
+        "/manifest.webmanifest",
+        "application/manifest+json",
+        include_bytes!("../app/manifest.webmanifest"),
+    ),
+    (
+        "/icon-180.png",
+        "image/png",
+        include_bytes!("../app/icon-180.png"),
+    ),
+    (
+        "/icon-512.png",
+        "image/png",
+        include_bytes!("../app/icon-512.png"),
+    ),
+];
+
+#[derive(Default)]
+pub struct Board {
+    pub record: Record,
+    pub problem: Option<String>,
+}
+
+pub struct App {
+    pub to_phones: ToPhones,
+    pub board: Mutex<Board>,
+}
+
+impl App {
+    pub fn publish(&self, record: &Record, problem: Option<String>) {
+        *self.board.lock().unwrap_or_else(PoisonError::into_inner) = Board {
+            record: record.clone(),
+            problem,
+        };
+    }
+}
+
+struct Refusal {
+    status: StatusCode,
+    explanation: String,
+}
+
+impl Refusal {
+    fn new(status: StatusCode, explanation: impl Into<String>) -> Self {
+        Self {
+            status,
+            explanation: explanation.into(),
+        }
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.explanation }))).into_response()
+    }
+}
+
+impl From<Error> for Refusal {
+    fn from(error: Error) -> Self {
+        eprintln!("the app hit an error: {error:#}");
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The PC hit an error. Its log has the details.",
+        )
+    }
+}
+
+type Answer = Result<Json<Value>, Refusal>;
+
+pub fn start(port: u16, app: Arc<App>) -> anyhow::Result<()> {
+    let runtime = runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let listener = runtime
+        .block_on(TcpListener::bind((Ipv4Addr::LOCALHOST, port)))
+        .with_context(|| format!("cannot listen on port {port}"))?;
+    let serve = async { axum::serve(listener, routes(app)).await };
+    thread::spawn(move || runtime.block_on(serve));
+    Ok(())
+}
+
+fn routes(app: Arc<App>) -> Router {
+    let mut routes = Router::new()
+        .route("/api/key", get(key))
+        .route("/api/alerts", get(alerts))
+        .route("/api/subscribe", post(subscribe))
+        .route("/api/unsubscribe", post(unsubscribe))
+        .route("/api/test", post(send_test));
+    for (path, content_type, page) in PAGES {
+        routes = routes.route(path, get(([(CONTENT_TYPE, content_type)], page)));
+    }
+    routes
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(from_fn(refuse_foreign_requests))
+        .layer(map_response(never_stored))
+        .with_state(app)
+}
+
+async fn refuse_foreign_requests(request: Request, next: Next) -> Result<Response, Refusal> {
+    if !is_addressed_to_us(request.headers()) {
+        let explanation = "Open this app by its Tailscale address.";
+        return Err(Refusal::new(StatusCode::FORBIDDEN, explanation));
+    }
+    let may_change_something = !request.method().is_safe();
+    if may_change_something && !brings_json(request.headers()) {
+        return Err(Refusal::new(StatusCode::BAD_REQUEST, "Send JSON."));
+    }
+    Ok(next.run(request).await)
+}
+
+fn is_addressed_to_us(headers: &HeaderMap) -> bool {
+    let address = header(headers, HOST).parse::<Authority>();
+    address.is_ok_and(|address| {
+        let name = address.host().to_ascii_lowercase();
+        name.ends_with(".ts.net") || name == "localhost" || name == "127.0.0.1"
+    })
+}
+
+fn brings_json(headers: &HeaderMap) -> bool {
+    header(headers, CONTENT_TYPE).starts_with("application/json")
+}
+
+fn header(headers: &HeaderMap, name: HeaderName) -> &str {
+    let value = headers.get(name);
+    value.and_then(|value| value.to_str().ok()).unwrap_or("")
+}
+
+async fn never_stored(response: Response) -> impl IntoResponse {
+    let headers = [
+        (CACHE_CONTROL, "no-store"),
+        (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ];
+    (headers, response)
+}
+
+async fn key(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(json!({ "publicKey": app.to_phones.phones.keys().public_key }))
+}
+
+async fn alerts(State(app): State<Arc<App>>) -> Json<Value> {
+    let board = app.board.lock().unwrap_or_else(PoisonError::into_inner);
+    let alerts: Vec<&Alert> = board.record.newest_first().collect();
+    Json(json!({
+        "alerts": alerts,
+        "lastId": board.record.last_id(),
+        "problem": board.problem,
+    }))
+}
+
+async fn subscribe(State(app): State<Arc<App>>, Json(phone): Json<UncheckedPhone>) -> Answer {
+    let phone = Phone::try_from(phone)
+        .map_err(|error| Refusal::new(StatusCode::BAD_REQUEST, error.to_string()))?;
+    let phones = &app.to_phones.phones;
+    let new = phones.with_endpoint(phone.endpoint().as_str()).is_none();
+    phones.add(phone)?;
+    if new {
+        eprintln!("a phone turned alerts on");
+    }
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct Unsubscribe {
+    endpoint: String,
+}
+
+async fn unsubscribe(State(app): State<Arc<App>>, Json(phone): Json<Unsubscribe>) -> Answer {
+    app.to_phones.phones.remove(&phone.endpoint)?;
+    eprintln!("a phone turned alerts off");
+    Ok(Json(json!({})))
+}
+
+async fn send_test(State(app): State<Arc<App>>) -> Answer {
+    let send = move || send_test_alert(&app.to_phones, Timestamp::now());
+    let outcome = spawn_blocking(send).await.map_err(Error::from)?;
+    eprintln!("test alert: {}", outcome.summary());
+    Ok(Json(json!(outcome)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::phones::tests::no_phones;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    #[test]
+    fn requests_that_a_foreign_web_page_can_make_a_browser_send_are_refused() {
+        let app = App {
+            to_phones: ToPhones::new(no_phones(), None).unwrap(),
+            board: Mutex::default(),
+        };
+        let routes = routes(Arc::new(app));
+        let runtime = runtime::Builder::new_current_thread().build().unwrap();
+        let status = |host: &str, content_type: &str| {
+            let request = Request::post("/api/test")
+                .header(HOST, host)
+                .header(CONTENT_TYPE, content_type)
+                .body(Body::from("{}"))
+                .unwrap();
+            let answer = runtime.block_on(routes.clone().oneshot(request));
+            answer.unwrap().status().as_u16()
+        };
+        for ours in ["MY-PC.tail1234.ts.net:8443", "localhost:8787"] {
+            assert_eq!(status(ours, "application/json"), 200, "{ours}");
+            assert_eq!(status(ours, "text/plain"), 400, "{ours}");
+        }
+        for foreign in ["attacker.example", "evil-ts.net", "pc.ts.net.evil.example"] {
+            assert_eq!(status(foreign, "application/json"), 403, "{foreign}");
+        }
+    }
+}

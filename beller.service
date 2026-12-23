@@ -1,0 +1,10 @@
+[Unit]
+Description=Beller, iPhone alerts for T3 Code threads
+
+[Service]
+ExecStart=%h/.local/bin/beller run
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=default.target

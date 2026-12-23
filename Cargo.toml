@@ -1,0 +1,24 @@
+[package]
+name = "beller"
+version = "0.2.0"
+edition = "2024"
+description = "Sends a push notification to your iPhone when a T3 Code thread needs input, finishes or fails."
+license = "MIT"
+repository = "https://github.com/BartoszWrobel591/beller"
+
+[dependencies]
+anyhow = "1.0.105"
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.23.1"
+jiff = { version = "1.1.1", default-features = false, features = ["std", "serde", "tz-system", "tzdb-zoneinfo"] }
+percent-encoding = { version = "2.3.2", default-features = false }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", default-features = false, features = ["net", "rt"] }
+toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse"] }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
