@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -107,9 +108,20 @@ impl SigningKeys {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct KeysAndPhones {
     keys: SigningKeys,
     phones: Vec<Phone>,
+    #[serde(default)]
+    ready_for_hidden_push: BTreeSet<String>,
+}
+
+impl KeysAndPhones {
+    fn forget(&mut self, endpoint: &str) {
+        self.phones
+            .retain(|known| known.endpoint.as_str() != endpoint);
+        self.ready_for_hidden_push.remove(endpoint);
+    }
 }
 
 pub struct Phones {
@@ -125,6 +137,7 @@ impl Phones {
         let no_phones_yet = KeysAndPhones {
             keys: SigningKeys::generate()?,
             phones: Vec::new(),
+            ready_for_hidden_push: BTreeSet::new(),
         };
         let mut created = Saved::not_yet_on_disk(no_phones_yet, file);
         created.write_if_different()?;
@@ -157,11 +170,40 @@ impl Phones {
         })
     }
 
-    pub fn remove(&self, endpoint: &str) -> Result<()> {
+    pub fn renew(&self, replaced_endpoint: &str, renewed: Phone) -> Result<()> {
+        let endpoint = renewed.endpoint.as_str().to_owned();
         self.locked().change(|saved| {
-            saved
-                .phones
-                .retain(|known| known.endpoint.as_str() != endpoint);
+            saved.forget(replaced_endpoint);
+            saved.forget(&endpoint);
+            saved.phones.push(renewed);
+            saved.ready_for_hidden_push.insert(endpoint);
+        })
+    }
+
+    pub fn remove(&self, endpoint: &str) -> Result<()> {
+        self.locked().change(|saved| saved.forget(endpoint))
+    }
+
+    pub fn ready_for_hidden_push(&self) -> Vec<String> {
+        let ready = self.locked().ready_for_hidden_push.clone();
+        ready.into_iter().collect()
+    }
+
+    pub fn is_ready_for_hidden_push(&self, endpoint: &str) -> bool {
+        self.locked().ready_for_hidden_push.contains(endpoint)
+    }
+
+    pub fn use_up_readiness(&self, endpoint: &str) -> Result<bool> {
+        let mut was_ready = false;
+        self.locked().change(|saved| {
+            was_ready = saved.ready_for_hidden_push.remove(endpoint);
+        })?;
+        Ok(was_ready)
+    }
+
+    pub fn give_back_readiness(&self, endpoint: &str) -> Result<()> {
+        self.locked().change(|saved| {
+            saved.ready_for_hidden_push.insert(endpoint.to_owned());
         })
     }
 
@@ -190,7 +232,7 @@ pub mod tests {
         "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
     const SECRET: &str = "BTBZMqHH6r4Tts7J_aSIgg";
 
-    fn phone_with(endpoint: &str) -> Value {
+    pub fn phone_with(endpoint: &str) -> Value {
         json!({ "endpoint": endpoint, "p256dh": PUBLIC_KEY, "auth": SECRET, "appUrl": APP })
     }
 
@@ -202,7 +244,37 @@ pub mod tests {
         Phones::from(Saved::only_in_memory(KeysAndPhones {
             keys: SigningKeys::generate().unwrap(),
             phones: Vec::new(),
+            ready_for_hidden_push: BTreeSet::new(),
         }))
+    }
+
+    pub fn phones_with_one() -> Phones {
+        let phones = no_phones();
+        phones.add(phone()).unwrap();
+        phones
+    }
+
+    pub fn renewed_phone() -> Phone {
+        serde_json::from_value(phone_with("https://web.push.apple.com/renewed")).unwrap()
+    }
+
+    #[test]
+    fn phone_takes_one_hidden_push_after_each_renewal() {
+        let old = phone();
+        let phones = phones_with_one();
+        assert!(!phones.use_up_readiness(old.endpoint().as_str()).unwrap());
+
+        phones
+            .renew(old.endpoint().as_str(), renewed_phone())
+            .unwrap();
+        assert_eq!(phones.all(), [renewed_phone()]);
+        let renewed = renewed_phone().endpoint().as_str().to_owned();
+        assert_eq!(phones.ready_for_hidden_push(), [renewed.as_str()]);
+        assert!(phones.use_up_readiness(&renewed).unwrap());
+        assert!(!phones.use_up_readiness(&renewed).unwrap());
+
+        phones.add(renewed_phone()).unwrap();
+        assert!(!phones.is_ready_for_hidden_push(&renewed));
     }
 
     #[test]
@@ -223,12 +295,13 @@ pub mod tests {
 
     #[test]
     fn phones_file_keeps_its_format() {
-        let file = json!({
+        let mut file = json!({
             "keys": { "publicKey": "public", "privateKey": "private" },
             "phones": [phone_with("https://web.push.apple.com/a")],
         });
         let loaded: KeysAndPhones = serde_json::from_value(file.clone()).unwrap();
         assert_eq!(loaded.phones, [phone()]);
+        file["readyForHiddenPush"] = json!([]);
         assert_eq!(serde_json::to_value(&loaded).unwrap(), file);
     }
 }

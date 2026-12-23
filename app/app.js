@@ -168,14 +168,15 @@ function refreshIfVisible() {
   if (document.visibilityState === "visible") refresh();
 }
 
-function shareWithPc(subscription) {
+async function shareWithPc(registration, subscription) {
   const { endpoint, keys } = subscription.toJSON();
-  return callApi("/api/subscribe", {
+  const { mustRenew } = await callApi("/api/subscribe", {
     endpoint,
     p256dh: keys.p256dh,
     auth: keys.auth,
     appUrl: `${location.origin}/`,
   });
+  if (mustRenew) registration.active.postMessage("renew");
 }
 
 function describeTest({ phones, accepted, problems }) {
@@ -187,11 +188,8 @@ function describeTest({ phones, accepted, problems }) {
 async function showAlertsStateOf(registration) {
   if (Notification.permission === "denied") return showOnly("alerts", "blocked");
   const subscription = await registration.pushManager.getSubscription();
-  if (!subscription) return showOnly("alerts", "off");
-  showOnly("alerts", "on");
-  await shareWithPc(subscription).catch((error) => {
-    if (!(error instanceof NoAnswer)) say(error.message, true);
-  });
+  showOnly("alerts", subscription ? "on" : "off");
+  return subscription;
 }
 
 function listenToButtons(registration) {
@@ -210,7 +208,7 @@ function listenToButtons(registration) {
       if (Notification.permission === "denied") return showOnly("alerts", "blocked");
       throw new Error(`Couldn't turn on alerts: ${error.message}`);
     }
-    await shareWithPc(subscription);
+    await shareWithPc(registration, subscription);
     showOnly("alerts", "on");
   });
 
@@ -241,7 +239,12 @@ async function start() {
   await navigator.serviceWorker.register("/sw.js");
   const registration = await navigator.serviceWorker.ready;
   listenToButtons(registration);
-  await showAlertsStateOf(registration);
+  navigator.serviceWorker.addEventListener("message", () => showAlertsStateOf(registration));
+  const subscription = await showAlertsStateOf(registration);
+  if (!subscription) return;
+  await shareWithPc(registration, subscription).catch((error) => {
+    if (!(error instanceof NoAnswer)) say(error.message, true);
+  });
 }
 
 start().catch((error) => say(error.message, true));

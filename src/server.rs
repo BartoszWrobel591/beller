@@ -23,7 +23,7 @@ use tokio::net::TcpListener;
 use tokio::runtime;
 use tokio::task::spawn_blocking;
 
-use crate::alerts::{Alert, Record, ToPhones, send_test_alert};
+use crate::alerts::{Alert, Alerts, Endpoint, Record, TIME_TO_RENEW, ToPhones, send_test_alert};
 use crate::phones::{Phone, UncheckedPhone};
 
 const MAX_BODY_BYTES: usize = 10_000;
@@ -69,6 +69,7 @@ pub struct Board {
 
 pub struct App {
     pub to_phones: ToPhones,
+    pub alerts: Arc<Alerts<ToPhones>>,
     pub board: Mutex<Board>,
 }
 
@@ -127,6 +128,7 @@ fn routes(app: Arc<App>) -> Router {
         .route("/api/key", get(key))
         .route("/api/alerts", get(alerts))
         .route("/api/subscribe", post(subscribe))
+        .route("/api/renew", post(renew))
         .route("/api/unsubscribe", post(unsubscribe))
         .route("/api/test", post(send_test));
     for (path, content_type, page) in PAGES {
@@ -202,14 +204,40 @@ fn alert_list(app: &App) -> Value {
 }
 
 async fn subscribe(State(app): State<Arc<App>>, Json(phone): Json<UncheckedPhone>) -> Answer {
-    let phone = Phone::try_from(phone)
-        .map_err(|error| Refusal::new(StatusCode::BAD_REQUEST, error.to_string()))?;
+    let phone = checked(phone)?;
+    let endpoint = phone.endpoint().as_str().to_owned();
     let phones = &app.to_phones.phones;
-    let new = phones.with_endpoint(phone.endpoint().as_str()).is_none();
+    let new = phones.with_endpoint(&endpoint).is_none();
     phones.add(phone)?;
     if new {
         eprintln!("a phone turned alerts on");
     }
+    let must_renew = !phones.is_ready_for_hidden_push(&endpoint);
+    if must_renew {
+        let now = Timestamp::now();
+        app.alerts.expect_renewal(&endpoint, TIME_TO_RENEW, now);
+    }
+    Ok(Json(json!({ "mustRenew": must_renew })))
+}
+
+fn checked(phone: UncheckedPhone) -> Result<Phone, Refusal> {
+    let refused = |error: Error| Refusal::new(StatusCode::BAD_REQUEST, error.to_string());
+    Phone::try_from(phone).map_err(refused)
+}
+
+#[derive(Deserialize)]
+struct Renewal {
+    replaces: Endpoint,
+    #[serde(flatten)]
+    phone: UncheckedPhone,
+}
+
+async fn renew(State(app): State<Arc<App>>, Json(renewal): Json<Renewal>) -> Answer {
+    let phone = checked(renewal.phone)?;
+    let endpoint = phone.endpoint().as_str().to_owned();
+    app.to_phones.phones.renew(&renewal.replaces, phone)?;
+    app.alerts.end_renewal(&renewal.replaces, &endpoint);
+    eprintln!("a phone renewed its subscription");
     Ok(Json(json!({})))
 }
 
@@ -234,17 +262,53 @@ async fn send_test(State(app): State<Arc<App>>) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::phones::tests::no_phones;
+    use crate::phones::tests::{no_phones, phone_with};
+    use crate::saved::Saved;
     use axum::body::{Body, to_bytes};
     use tower::ServiceExt;
 
+    fn app_without_phones() -> App {
+        let to_phones = ToPhones::new(no_phones(), None).unwrap();
+        let nothing_saved = Saved::only_in_memory(Record::default());
+        let alerts = Alerts::new(to_phones.clone(), nothing_saved, Timestamp::now());
+        App {
+            to_phones,
+            alerts: Arc::new(alerts),
+            board: Mutex::default(),
+        }
+    }
+
+    #[test]
+    fn phone_is_asked_to_renew_until_it_has() {
+        let routes = routes(Arc::new(app_without_phones()));
+        let runtime = runtime::Builder::new_current_thread().build().unwrap();
+        let post = |path: &str, body: &Value| {
+            let request = Request::post(path)
+                .header(HOST, "localhost")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            runtime.block_on(async {
+                let answer = routes.clone().oneshot(request).await.unwrap();
+                assert_eq!(answer.status(), StatusCode::OK);
+                let answer = to_bytes(answer.into_body(), 1000).await.unwrap();
+                serde_json::from_slice::<Value>(&answer).unwrap()
+            })
+        };
+        let old = phone_with("https://web.push.apple.com/old");
+        let new = phone_with("https://web.push.apple.com/new");
+        for _ in ["turned on", "app opened again"] {
+            assert_eq!(post("/api/subscribe", &old), json!({ "mustRenew": true }));
+        }
+        let mut renewal = new.clone();
+        renewal["replaces"] = old["endpoint"].clone();
+        post("/api/renew", &renewal);
+        assert_eq!(post("/api/subscribe", &new), json!({ "mustRenew": false }));
+    }
+
     #[test]
     fn requests_that_a_foreign_web_page_can_make_a_browser_send_are_refused() {
-        let app = App {
-            to_phones: ToPhones::new(no_phones(), None).unwrap(),
-            board: Mutex::default(),
-        };
-        let routes = routes(Arc::new(app));
+        let routes = routes(Arc::new(app_without_phones()));
         let runtime = runtime::Builder::new_current_thread().build().unwrap();
         let status = |host: &str, content_type: &str| {
             let request = Request::post("/api/test")
@@ -266,10 +330,7 @@ mod tests {
 
     #[test]
     fn alert_list_the_phone_already_has_is_not_sent_again() {
-        let app = Arc::new(App {
-            to_phones: ToPhones::new(no_phones(), None).unwrap(),
-            board: Mutex::default(),
-        });
+        let app = Arc::new(app_without_phones());
         let routes = routes(Arc::clone(&app));
         let runtime = runtime::Builder::new_current_thread().build().unwrap();
         let ask = |known_tag: &str| {
