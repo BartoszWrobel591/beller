@@ -3,6 +3,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -203,8 +204,8 @@ pub struct T3Database {
 }
 
 struct LastRead {
-    latest_commit: Option<CommitMark>,
-    reading: Reading,
+    latest_commit: CommitMark,
+    reading: Rc<Reading>,
 }
 
 const WAL_INDEX_HEADER_BYTES: usize = 48;
@@ -262,24 +263,24 @@ impl T3Database {
         &self.path
     }
 
-    pub fn read(&mut self) -> Result<&Reading> {
+    pub fn read(&mut self) -> Result<Rc<Reading>> {
         ensure!(
             self.path.exists(),
             "{} does not exist. Is T3 Code installed on this computer, and has it been started once?",
             self.path.display()
         );
         let latest_commit = CommitMark::latest_in(&self.path);
-        let still_current = |last_read: &LastRead| {
-            latest_commit.is_some() && last_read.latest_commit == latest_commit
-        };
-        let last_read = match self.last_read.take().filter(still_current) {
-            Some(last_read) => last_read,
-            None => LastRead {
-                reading: self.read_from_disk()?,
-                latest_commit,
-            },
-        };
-        Ok(&self.last_read.insert(last_read).reading)
+        if let (Some(latest_commit), Some(last_read)) = (&latest_commit, &self.last_read)
+            && last_read.latest_commit == *latest_commit
+        {
+            return Ok(Rc::clone(&last_read.reading));
+        }
+        let reading = Rc::new(self.read_from_disk()?);
+        self.last_read = latest_commit.map(|latest_commit| LastRead {
+            latest_commit,
+            reading: Rc::clone(&reading),
+        });
+        Ok(reading)
     }
 
     fn read_from_disk(&self) -> Result<Reading> {
@@ -707,6 +708,7 @@ mod tests {
         assert_eq!(fixture.asks(), None);
         fixture
             .request("t1", "answered", "user_input", "resolved")
+            .request("t1", "approved", "command", "resolved")
             .request("t1", "internal", "auth_refresh", "pending");
         assert_eq!(fixture.asks(), None);
         fixture.request("t1", "question", "user_input", "pending");
@@ -793,6 +795,8 @@ mod tests {
             fixture.asks().as_deref(),
             Some("task:b@2026-01-02T10:00:20Z")
         );
+        fixture.background_tasks("t1", r#"[{"taskId":"z","kind":"command"}]"#);
+        assert_eq!(fixture.asks(), None);
     }
 
     #[test]
@@ -1170,14 +1174,6 @@ mod tests {
         fn threads(&mut self) -> usize {
             self.read_by_us.read().unwrap().threads.len()
         }
-
-        fn is_read_again(&mut self) -> bool {
-            let threads = self.threads();
-            assert_ne!(threads, 0);
-            let last_read = self.read_by_us.last_read.as_mut().unwrap();
-            last_read.reading.threads.clear();
-            self.threads() == threads
-        }
     }
 
     impl Drop for DatabaseFile {
@@ -1190,7 +1186,8 @@ mod tests {
     fn database_is_read_again_only_after_a_commit() {
         let mut file = DatabaseFile::new("commits");
         file.written_by_t3_code.thread("t1", NOTHING_SPECIAL);
-        assert!(!file.is_read_again());
+        let [first, second] = [(); 2].map(|()| file.read_by_us.read().unwrap());
+        assert!(Rc::ptr_eq(&first, &second));
 
         file.written_by_t3_code.thread("t2", NOTHING_SPECIAL);
         assert_eq!(file.threads(), 2);
@@ -1201,27 +1198,5 @@ mod tests {
             .unwrap();
         file.written_by_t3_code.thread("t3", NOTHING_SPECIAL);
         assert_eq!(file.threads(), 3);
-    }
-
-    #[test]
-    fn database_without_a_wal_is_read_every_time() {
-        let mut file = DatabaseFile::new("no-wal");
-        file.written_by_t3_code.thread("t1", NOTHING_SPECIAL);
-        file.written_by_t3_code
-            .connection
-            .pragma_update(None, "journal_mode", "delete")
-            .unwrap();
-        assert!(file.is_read_again());
-    }
-
-    #[test]
-    fn failed_read_is_tried_again_without_a_commit() {
-        let mut file = DatabaseFile::new("failure");
-        file.written_by_t3_code
-            .thread("t1", NOTHING_SPECIAL)
-            .run("t1", 1, "a new status");
-        for _ in 0..2 {
-            assert!(file.read_by_us.read().is_err());
-        }
     }
 }

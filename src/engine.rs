@@ -95,7 +95,6 @@ struct ThreadMemory {
     handled_requests: Vec<String>,
     latest_handled_end: Timestamp,
     work: Work,
-    held_until: Option<Timestamp>,
 }
 
 impl ThreadMemory {
@@ -107,7 +106,6 @@ impl ThreadMemory {
             handled_requests: Vec::new(),
             latest_handled_end: now - NEWS_IN_A_NEW_THREAD_MAX_AGE,
             work: Work::NothingToAnnounce,
-            held_until: None,
         }
     }
 
@@ -141,7 +139,6 @@ impl ThreadMemory {
             self.last_seen_at = thread.last_seen_at;
             self.last_report_at = Some(now);
         }
-        self.held_until = None;
         let request = self.request_to_announce(thread, now);
         let end_of_work = self.end_of_work_to_announce(thread, now);
         request.into_iter().chain(end_of_work).collect()
@@ -154,15 +151,6 @@ impl ThreadMemory {
         next_regular_report.map_or(moment, |report| report.max(moment))
     }
 
-    fn must_wait_for_a_report(&mut self, reported_at: Timestamp, now: Timestamp) -> bool {
-        let arrives_by = reported_at + TIME_FOR_A_REPORT_TO_ARRIVE;
-        let must_wait = now < arrives_by;
-        if must_wait {
-            self.held_until = earliest(self.held_until, Some(arrives_by));
-        }
-        must_wait
-    }
-
     fn request_to_announce(&mut self, thread: &Thread, now: Timestamp) -> Option<Notice> {
         let Some(request) = &thread.pending_user_request else {
             self.handled_requests.clear();
@@ -173,7 +161,7 @@ impl ThreadMemory {
         }
         let already_seen = thread.was_seen_since(request.asked_at);
         let reported_at = self.an_open_thread_is_reported_at(request.asked_at);
-        if !already_seen && self.must_wait_for_a_report(reported_at, now) {
+        if !already_seen && must_wait_for_a_report(reported_at, now) {
             return None;
         }
         self.handled_requests.push(request.id.clone());
@@ -236,7 +224,7 @@ impl ThreadMemory {
             return None;
         }
         let (started_at, last_seen_while_held) = (*started_at, *last_seen_while_held);
-        if self.must_wait_for_a_report(ended_at, now) {
+        if must_wait_for_a_report(ended_at, now) {
             return None;
         }
         let happened_at = match last_seen_while_held {
@@ -256,21 +244,16 @@ impl ThreadMemory {
     }
 }
 
-fn earliest(one: Option<Timestamp>, other: Option<Timestamp>) -> Option<Timestamp> {
-    one.into_iter().chain(other).min()
+fn must_wait_for_a_report(reported_at: Timestamp, now: Timestamp) -> bool {
+    now < reported_at + TIME_FOR_A_REPORT_TO_ARRIVE
 }
 
 #[derive(Default)]
 pub struct Watch {
     memories: Option<HashMap<String, ThreadMemory>>,
-    held_until: Option<Timestamp>,
 }
 
 impl Watch {
-    pub fn held_until(&self) -> Option<Timestamp> {
-        self.held_until
-    }
-
     pub fn check<'a>(
         &mut self,
         threads: &'a [Thread],
@@ -284,14 +267,12 @@ impl Watch {
             self.memories = Some(threads.iter().map(remember).collect());
             return Vec::new();
         };
-        self.held_until = None;
         let mut notices = Vec::new();
         for thread in threads {
             let memory = memories
                 .entry(thread.thread_id.clone())
                 .or_insert_with(|| ThreadMemory::of_a_new_thread(now));
             let new = memory.advance(thread, now);
-            self.held_until = earliest(self.held_until, memory.held_until);
             notices.extend(new.into_iter().map(|notice| (notice, thread)));
         }
         notices
@@ -677,30 +658,5 @@ mod tests {
             announced,
             [(Kind::Finished, "running"), (Kind::NeedsInput, "new")]
         );
-    }
-
-    #[test]
-    fn next_check_is_due_when_the_first_held_notice_is() {
-        let mut watch = Watch::default();
-        let mut held_until = |now, threads: &[Thread]| {
-            let notices = watch.check(threads, at(now)).len();
-            (notices, watch.held_until())
-        };
-        let asking = |last_seen_at| Thread {
-            thread_id: "asking".into(),
-            ..asks(Some(("question", 58)), Some(last_seen_at))
-        };
-        assert_eq!(held_until(10, &[run("r1", 5)]), (0, None));
-
-        let just_ended = ended("r1", 5, 58, Completed);
-        assert_eq!(
-            held_until(58, &[asking(50), just_ended.clone()]),
-            (0, Some(at(59)))
-        );
-        assert_eq!(
-            held_until(59, &[asking(50), just_ended.clone()]),
-            (1, Some(at(119)))
-        );
-        assert_eq!(held_until(60, &[just_ended]), (0, None));
     }
 }
