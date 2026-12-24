@@ -1,5 +1,5 @@
 use std::net::Ipv4Addr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use anyhow::{Context, Error};
@@ -23,7 +23,7 @@ use tokio::net::TcpListener;
 use tokio::runtime;
 use tokio::task::spawn_blocking;
 
-use crate::alerts::{Alert, Alerts, Endpoint, Record, TIME_TO_RENEW, ToPhones, send_test_alert};
+use crate::alerts::{Alert, Alerts, Endpoint, TIME_TO_RENEW, ToPhones, send_test_alert};
 use crate::phones::{Phone, UncheckedPhone};
 
 const MAX_BODY_BYTES: usize = 10_000;
@@ -61,21 +61,14 @@ const PAGES: [(&str, &str, &[u8]); 6] = [
     ),
 ];
 
-#[derive(Default)]
-pub struct Board {
-    pub record: Record,
-    pub problem: Option<String>,
-}
-
 pub struct App {
-    pub to_phones: ToPhones,
     pub alerts: Arc<Alerts<ToPhones>>,
-    pub board: Mutex<Board>,
+    pub problem: Mutex<Option<String>>,
 }
 
 impl App {
-    pub fn publish(&self, record: Record, problem: Option<String>) {
-        *self.board.lock().unwrap_or_else(PoisonError::into_inner) = Board { record, problem };
+    pub fn problem(&self) -> MutexGuard<'_, Option<String>> {
+        self.problem.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -179,7 +172,7 @@ async fn never_stored(response: Response) -> impl IntoResponse {
 }
 
 async fn key(State(app): State<Arc<App>>) -> Json<Value> {
-    Json(json!({ "publicKey": app.to_phones.phones.keys().public_key }))
+    Json(json!({ "publicKey": app.alerts.service.phones.keys().public_key }))
 }
 
 async fn alerts(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -194,30 +187,31 @@ async fn alerts(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 }
 
 fn alert_list(app: &App) -> Value {
-    let board = app.board.lock().unwrap_or_else(PoisonError::into_inner);
-    let alerts: Vec<&Alert> = board.record.newest_first().collect();
+    let record = app.alerts.record();
+    let alerts: Vec<&Alert> = record.newest_first().collect();
     json!({
         "alerts": alerts,
-        "lastId": board.record.last_id(),
-        "problem": board.problem,
+        "lastId": record.last_id(),
+        "problem": *app.problem(),
     })
 }
 
 async fn subscribe(State(app): State<Arc<App>>, Json(phone): Json<UncheckedPhone>) -> Answer {
     let phone = checked(phone)?;
     let endpoint = phone.endpoint().as_str().to_owned();
-    let phones = &app.to_phones.phones;
-    let new = phones.with_endpoint(&endpoint).is_none();
-    phones.add(phone)?;
-    if new {
+    if app.alerts.service.phones.add(phone)? {
         eprintln!("a phone turned alerts on");
     }
-    let must_renew = !phones.is_ready_for_hidden_push(&endpoint);
+    Ok(renewal_request(&app, &endpoint))
+}
+
+fn renewal_request(app: &App, endpoint: &Endpoint) -> Json<Value> {
+    let must_renew = app.alerts.service.phones.must_renew(endpoint);
     if must_renew {
         let now = Timestamp::now();
-        app.alerts.expect_renewal(&endpoint, TIME_TO_RENEW, now);
+        app.alerts.expect_renewal(endpoint, TIME_TO_RENEW, now);
     }
-    Ok(Json(json!({ "mustRenew": must_renew })))
+    Json(json!({ "mustRenew": must_renew }))
 }
 
 fn checked(phone: UncheckedPhone) -> Result<Phone, Refusal> {
@@ -235,11 +229,10 @@ struct Renewal {
 async fn renew(State(app): State<Arc<App>>, Json(renewal): Json<Renewal>) -> Answer {
     let phone = checked(renewal.phone)?;
     let endpoint = phone.endpoint().as_str().to_owned();
-    app.to_phones.phones.renew(&renewal.replaces, phone)?;
-    let now = Timestamp::now();
-    app.alerts.end_renewal(&renewal.replaces, &endpoint, now);
+    app.alerts
+        .renew(&renewal.replaces, phone, Timestamp::now())?;
     eprintln!("a phone renewed its subscription");
-    Ok(Json(json!({})))
+    Ok(renewal_request(&app, &endpoint))
 }
 
 #[derive(Deserialize)]
@@ -248,13 +241,13 @@ struct Unsubscribe {
 }
 
 async fn unsubscribe(State(app): State<Arc<App>>, Json(phone): Json<Unsubscribe>) -> Answer {
-    app.to_phones.phones.remove(&phone.endpoint)?;
+    app.alerts.service.phones.remove(&phone.endpoint)?;
     eprintln!("a phone turned alerts off");
     Ok(Json(json!({})))
 }
 
 async fn send_test(State(app): State<Arc<App>>) -> Answer {
-    let send = move || send_test_alert(&app.to_phones, Timestamp::now());
+    let send = move || send_test_alert(&app.alerts.service, Timestamp::now());
     let outcome = spawn_blocking(send).await.map_err(Error::from)?;
     eprintln!("test alert: {}", outcome.summary());
     Ok(Json(json!(outcome)))
@@ -263,7 +256,8 @@ async fn send_test(State(app): State<Arc<App>>) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::phones::tests::{no_phones, phone_with};
+    use crate::alerts::Record;
+    use crate::phones::tests::{no_phones, phone, renewed_phone};
     use crate::saved::Saved;
     use axum::body::{Body, to_bytes};
     use tower::ServiceExt;
@@ -271,40 +265,44 @@ mod tests {
     fn app_without_phones() -> App {
         let to_phones = ToPhones::new(no_phones(), None).unwrap();
         let nothing_saved = Saved::only_in_memory(Record::default());
-        let alerts = Alerts::new(to_phones.clone(), nothing_saved, Timestamp::now());
+        let alerts = Alerts::new(to_phones, nothing_saved, Timestamp::now());
         App {
-            to_phones,
             alerts: Arc::new(alerts),
-            board: Mutex::default(),
+            problem: Mutex::default(),
         }
     }
 
     #[test]
-    fn phone_is_asked_to_renew_until_it_has() {
-        let routes = routes(Arc::new(app_without_phones()));
+    fn only_a_phone_that_used_up_its_hidden_push_is_asked_to_renew() {
+        let app = Arc::new(app_without_phones());
+        let routes = routes(Arc::clone(&app));
         let runtime = runtime::Builder::new_current_thread().build().unwrap();
-        let post = |path: &str, body: &Value| {
+        let is_asked = |path: &str, body: &Value| {
             let request = Request::post(path)
                 .header(HOST, "localhost")
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(body.to_string()))
                 .unwrap();
-            runtime.block_on(async {
+            let answer = runtime.block_on(async {
                 let answer = routes.clone().oneshot(request).await.unwrap();
                 assert_eq!(answer.status(), StatusCode::OK);
-                let answer = to_bytes(answer.into_body(), 1000).await.unwrap();
-                serde_json::from_slice::<Value>(&answer).unwrap()
-            })
+                to_bytes(answer.into_body(), 1000).await.unwrap()
+            });
+            let answer: Value = serde_json::from_slice(&answer).unwrap();
+            answer["mustRenew"].as_bool().unwrap()
         };
-        let old = phone_with("https://web.push.apple.com/old");
-        let new = phone_with("https://web.push.apple.com/new");
-        for _ in ["turned on", "app opened again"] {
-            assert_eq!(post("/api/subscribe", &old), json!({ "mustRenew": true }));
-        }
-        let mut renewal = new.clone();
-        renewal["replaces"] = old["endpoint"].clone();
-        post("/api/renew", &renewal);
-        assert_eq!(post("/api/subscribe", &new), json!({ "mustRenew": false }));
+        let [old, mut renewed] = [phone(), renewed_phone()].map(|phone| json!(phone));
+        assert!(!is_asked("/api/subscribe", &old));
+        let endpoint = old["endpoint"].as_str().unwrap();
+        let phones = &app.alerts.service.phones;
+        phones.use_up_readiness(endpoint).unwrap();
+        assert!(is_asked("/api/subscribe", &old));
+
+        renewed["replaces"] = json!(endpoint);
+        assert!(!is_asked("/api/renew", &renewed));
+        assert!(!is_asked("/api/subscribe", &renewed));
+        assert!(!is_asked("/api/subscribe", &old));
+        assert_eq!(phones.all(), [renewed_phone()]);
     }
 
     #[test]
@@ -351,7 +349,7 @@ mod tests {
         assert!(length > 0);
         assert_eq!(ask(&tag), (304, tag.clone(), 0));
 
-        app.publish(Record::default(), Some("a problem".into()));
+        *app.problem() = Some("a problem".into());
         let (status, new_tag, _) = ask(&tag);
         assert_eq!(status, 200);
         assert_ne!(new_tag, tag);

@@ -20,7 +20,7 @@ use crate::phones::{Phone, SigningKeys};
 
 const CONTACT_FOR_APPLE: &str = env!("CARGO_PKG_REPOSITORY");
 const KEEP_ALERT_FOR_AN_OFFLINE_PHONE: Duration = Duration::from_secs(4 * 3600);
-pub const KEEP_HIDDEN_PUSH_FOR_AN_OFFLINE_PHONE: Duration = Duration::from_secs(15);
+const NEVER_REPLACE_AN_ALERT_APPLE_KEEPS: Duration = Duration::ZERO;
 const SIGNED_TOKEN_LIFETIME: SignedDuration = SignedDuration::from_hours(12);
 const SIGNED_TOKEN_REUSE: SignedDuration = SignedDuration::from_hours(11);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -85,7 +85,6 @@ impl Push {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HiddenPush {
     pub tags_to_close: Vec<String>,
     pub unread_count: usize,
@@ -219,7 +218,7 @@ impl ApplePush {
         push: &HiddenPush,
         now: Timestamp,
     ) -> Result<(), PushError> {
-        let keep = KEEP_HIDDEN_PUSH_FOR_AN_OFFLINE_PHONE;
+        let keep = NEVER_REPLACE_AN_ALERT_APPLE_KEEPS;
         self.post(phone, &push.payload(), HIDDEN_PUSH, keep, now)
     }
 

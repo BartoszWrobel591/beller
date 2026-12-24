@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::address::HttpsAddress;
 use crate::saved::Saved;
+
+type PublicKey = [u8; 65];
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,7 +27,7 @@ pub struct UncheckedPhone {
 #[serde(try_from = "UncheckedPhone", into = "UncheckedPhone")]
 pub struct Phone {
     endpoint: HttpsAddress,
-    public_key: [u8; 65],
+    public_key: PublicKey,
     secret: [u8; 16],
     app_url: HttpsAddress,
 }
@@ -75,7 +77,7 @@ impl Phone {
         &self.endpoint
     }
 
-    pub fn public_key(&self) -> &[u8; 65] {
+    pub fn public_key(&self) -> &PublicKey {
         &self.public_key
     }
 
@@ -114,13 +116,61 @@ struct KeysAndPhones {
     phones: Vec<Phone>,
     #[serde(default)]
     ready_for_hidden_push: BTreeSet<String>,
+    #[serde(skip)]
+    replaced_keys: HashMap<String, PublicKey>,
 }
 
 impl KeysAndPhones {
+    fn without_phones(keys: SigningKeys) -> Self {
+        Self {
+            keys,
+            phones: Vec::new(),
+            ready_for_hidden_push: BTreeSet::new(),
+            replaced_keys: HashMap::new(),
+        }
+    }
+
+    fn with_endpoint(&self, endpoint: &str) -> Option<&Phone> {
+        let has_endpoint = |phone: &&Phone| phone.endpoint.as_str() == endpoint;
+        self.phones.iter().find(has_endpoint)
+    }
+
+    fn add(&mut self, phone: Phone) -> bool {
+        if self
+            .replaced_keys
+            .values()
+            .any(|key| *key == phone.public_key)
+        {
+            return false;
+        }
+        let has_its_key = |known: &Phone| known.public_key == phone.public_key;
+        let is_new = !self.phones.iter().any(has_its_key);
+        if is_new {
+            let endpoint = phone.endpoint.as_str().to_owned();
+            self.ready_for_hidden_push.insert(endpoint);
+        }
+        self.phones.retain(|known| known.endpoint != phone.endpoint);
+        self.phones.push(phone);
+        is_new
+    }
+
+    fn renew(&mut self, replaced_endpoint: &str, renewed: Phone) {
+        let endpoint = renewed.endpoint.as_str().to_owned();
+        let replaced = self.with_endpoint(replaced_endpoint);
+        let replaced_key = replaced.map(|phone| phone.public_key);
+        self.add(renewed);
+        if endpoint != replaced_endpoint {
+            self.forget(replaced_endpoint);
+            self.replaced_keys
+                .extend(replaced_key.map(|key| (endpoint, key)));
+        }
+    }
+
     fn forget(&mut self, endpoint: &str) {
         self.phones
             .retain(|known| known.endpoint.as_str() != endpoint);
         self.ready_for_hidden_push.remove(endpoint);
+        self.replaced_keys.remove(endpoint);
     }
 }
 
@@ -134,11 +184,7 @@ impl Phones {
         if let Some(phones) = Self::load(file.clone())? {
             return Ok(phones);
         }
-        let no_phones_yet = KeysAndPhones {
-            keys: SigningKeys::generate()?,
-            phones: Vec::new(),
-            ready_for_hidden_push: BTreeSet::new(),
-        };
+        let no_phones_yet = KeysAndPhones::without_phones(SigningKeys::generate()?);
         let mut created = Saved::not_yet_on_disk(no_phones_yet, file);
         created.write_if_different()?;
         Ok(Self::from(created))
@@ -157,27 +203,16 @@ impl Phones {
     }
 
     pub fn with_endpoint(&self, endpoint: &str) -> Option<Phone> {
-        let has_endpoint = |phone: &&Phone| phone.endpoint.as_str() == endpoint;
-        self.locked().phones.iter().find(has_endpoint).cloned()
+        self.locked().with_endpoint(endpoint).cloned()
     }
 
-    pub fn add(&self, phone: Phone) -> Result<()> {
-        self.locked().change(|saved| {
-            saved
-                .phones
-                .retain(|known| known.endpoint != phone.endpoint);
-            saved.phones.push(phone);
-        })
+    pub fn add(&self, phone: Phone) -> Result<bool> {
+        self.locked().change(|saved| saved.add(phone))
     }
 
     pub fn renew(&self, replaced_endpoint: &str, renewed: Phone) -> Result<()> {
-        let endpoint = renewed.endpoint.as_str().to_owned();
-        self.locked().change(|saved| {
-            saved.forget(replaced_endpoint);
-            saved.forget(&endpoint);
-            saved.phones.push(renewed);
-            saved.ready_for_hidden_push.insert(endpoint);
-        })
+        self.locked()
+            .change(|saved| saved.renew(replaced_endpoint, renewed))
     }
 
     pub fn remove(&self, endpoint: &str) -> Result<()> {
@@ -185,20 +220,18 @@ impl Phones {
     }
 
     pub fn ready_for_hidden_push(&self) -> Vec<String> {
-        let ready = self.locked().ready_for_hidden_push.clone();
-        ready.into_iter().collect()
+        let saved = self.locked();
+        saved.ready_for_hidden_push.iter().cloned().collect()
     }
 
-    pub fn is_ready_for_hidden_push(&self, endpoint: &str) -> bool {
-        self.locked().ready_for_hidden_push.contains(endpoint)
+    pub fn must_renew(&self, endpoint: &str) -> bool {
+        let saved = self.locked();
+        saved.with_endpoint(endpoint).is_some() && !saved.ready_for_hidden_push.contains(endpoint)
     }
 
     pub fn use_up_readiness(&self, endpoint: &str) -> Result<bool> {
-        let mut was_ready = false;
-        self.locked().change(|saved| {
-            was_ready = saved.ready_for_hidden_push.remove(endpoint);
-        })?;
-        Ok(was_ready)
+        self.locked()
+            .change(|saved| saved.ready_for_hidden_push.remove(endpoint))
     }
 
     pub fn give_back_readiness(&self, endpoint: &str) -> Result<()> {
@@ -230,9 +263,11 @@ pub mod tests {
     const APP: &str = "https://pc.example.ts.net:8443/";
     const PUBLIC_KEY: &str =
         "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
+    const RENEWED_PUBLIC_KEY: &str =
+        "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8";
     const SECRET: &str = "BTBZMqHH6r4Tts7J_aSIgg";
 
-    pub fn phone_with(endpoint: &str) -> Value {
+    fn phone_with(endpoint: &str) -> Value {
         json!({ "endpoint": endpoint, "p256dh": PUBLIC_KEY, "auth": SECRET, "appUrl": APP })
     }
 
@@ -241,11 +276,8 @@ pub mod tests {
     }
 
     pub fn no_phones() -> Phones {
-        Phones::from(Saved::only_in_memory(KeysAndPhones {
-            keys: SigningKeys::generate().unwrap(),
-            phones: Vec::new(),
-            ready_for_hidden_push: BTreeSet::new(),
-        }))
+        let keys = SigningKeys::generate().unwrap();
+        Phones::from(Saved::only_in_memory(KeysAndPhones::without_phones(keys)))
     }
 
     pub fn phones_with_one() -> Phones {
@@ -255,26 +287,41 @@ pub mod tests {
     }
 
     pub fn renewed_phone() -> Phone {
-        serde_json::from_value(phone_with("https://web.push.apple.com/renewed")).unwrap()
+        let mut renewed = phone_with("https://web.push.apple.com/renewed");
+        renewed["p256dh"] = json!(RENEWED_PUBLIC_KEY);
+        serde_json::from_value(renewed).unwrap()
     }
 
     #[test]
-    fn phone_takes_one_hidden_push_after_each_renewal() {
-        let old = phone();
+    fn phone_takes_one_hidden_push_for_each_subscription() {
         let phones = phones_with_one();
-        assert!(!phones.use_up_readiness(old.endpoint().as_str()).unwrap());
+        let endpoint = phone().endpoint.as_str().to_owned();
+        assert!(phones.use_up_readiness(&endpoint).unwrap());
+        assert!(!phones.use_up_readiness(&endpoint).unwrap());
 
+        assert!(!phones.add(phone()).unwrap());
+        phones.renew(&endpoint, phone()).unwrap();
+        assert!(phones.must_renew(&endpoint));
+
+        let new_subscription_at_the_same_address = Phone {
+            endpoint: phone().endpoint,
+            ..renewed_phone()
+        };
         phones
-            .renew(old.endpoint().as_str(), renewed_phone())
+            .renew(&endpoint, new_subscription_at_the_same_address)
             .unwrap();
-        assert_eq!(phones.all(), [renewed_phone()]);
-        let renewed = renewed_phone().endpoint().as_str().to_owned();
-        assert_eq!(phones.ready_for_hidden_push(), [renewed.as_str()]);
-        assert!(phones.use_up_readiness(&renewed).unwrap());
-        assert!(!phones.use_up_readiness(&renewed).unwrap());
+        assert!(!phones.must_renew(&endpoint));
+        assert_eq!(phones.ready_for_hidden_push(), [endpoint]);
+    }
 
-        phones.add(renewed_phone()).unwrap();
-        assert!(!phones.is_ready_for_hidden_push(&renewed));
+    #[test]
+    fn subscription_that_was_replaced_is_not_added_again() {
+        let phones = phones_with_one();
+        let old = phone().endpoint.as_str().to_owned();
+        phones.renew(&old, renewed_phone()).unwrap();
+        assert!(!phones.add(phone()).unwrap());
+        assert!(!phones.must_renew(&old));
+        assert_eq!(phones.all(), [renewed_phone()]);
     }
 
     #[test]
