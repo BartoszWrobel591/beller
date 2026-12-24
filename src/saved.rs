@@ -44,9 +44,10 @@ impl<T: Serialize + DeserializeOwned> Saved<T> {
         }
     }
 
-    pub fn change(&mut self, change: impl FnOnce(&mut T)) -> Result<()> {
-        change(&mut self.value);
-        self.write_if_different()
+    pub fn change<R>(&mut self, change: impl FnOnce(&mut T) -> R) -> Result<R> {
+        let result = change(&mut self.value);
+        self.write_if_different()?;
+        Ok(result)
     }
 
     pub fn write_if_different(&mut self) -> Result<()> {

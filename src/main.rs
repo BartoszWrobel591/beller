@@ -124,12 +124,12 @@ fn run() -> Result<()> {
     let config = Config::load()?;
     let phones = Phones::load_or_create(config::phones_path())?;
     let to_phones = ToPhones::new(phones, config.quiet_hours)?;
+    let alerts = Alerts::new(to_phones, saved_alerts(), Timestamp::now());
+    let alerts = Arc::new(alerts);
     let app = Arc::new(App {
-        to_phones: to_phones.clone(),
-        board: Default::default(),
+        alerts: Arc::clone(&alerts),
+        problem: Default::default(),
     });
-    let alerts = Alerts::new(to_phones, saved_alerts());
-    app.publish(alerts.record(), None);
     server::start(config.port, Arc::clone(&app))?;
     eprintln!(
         "the phone app is served at http://127.0.0.1:{}",
@@ -150,14 +150,14 @@ fn saved_alerts() -> Saved<Record> {
 fn dry_run() -> Result<()> {
     eprintln!("dry run: nothing is sent");
     let nothing_saved = Saved::only_in_memory(Record::default());
-    watch_threads(Alerts::new(Terminal, nothing_saved), None)
+    let alerts = Alerts::new(Terminal, nothing_saved, Timestamp::now());
+    watch_threads(Arc::new(alerts), None)
 }
 
 fn watch_threads<Service: PushService + Send + Sync + 'static>(
-    alerts: Alerts<Service>,
+    alerts: Arc<Alerts<Service>>,
     app: Option<&App>,
 ) -> Result<()> {
-    let alerts = Arc::new(alerts);
     let delivering = Arc::clone(&alerts);
     let delivery = thread::spawn(move || delivering.keep_delivering());
     let mut t3 = T3Database::new();
@@ -200,6 +200,7 @@ fn watch_threads<Service: PushService + Send + Sync + 'static>(
                     alerts.queue_notice(&notice, thread, now);
                 }
                 alerts.mark_seen_threads_as_read(threads);
+                alerts.close_read_alerts_on_phones(now);
                 held_until = watch.held_until();
             }
             Err(error) => {
@@ -217,7 +218,7 @@ fn watch_threads<Service: PushService + Send + Sync + 'static>(
         }
 
         if let Some(app) = app {
-            app.publish(alerts.record(), read_health.problem().map(str::to_owned));
+            *app.problem() = read_health.problem().map(str::to_owned);
         }
         ensure!(!delivery.is_finished(), "alerts are no longer delivered");
         let time_to_next_check = CHECK_INTERVAL.saturating_sub(check_started.elapsed());
@@ -260,7 +261,11 @@ fn print_check_report() -> Result<()> {
     println!("App:       http://127.0.0.1:{} ({answers})", config.port);
     match Phones::load(config::phones_path()) {
         Ok(Some(phones)) if !phones.all().is_empty() => {
-            println!("Phones:    {} take alerts", phones.all().len())
+            println!(
+                "Phones:    {} take alerts, {} can close read ones by themselves",
+                phones.all().len(),
+                phones.ready_for_hidden_push().len()
+            )
         }
         Ok(_) => println!("Phones:    none yet; open the app on your iPhone to turn alerts on"),
         Err(error) => println!("Phones:    {error:#}"),

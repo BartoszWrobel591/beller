@@ -1,3 +1,4 @@
+use std::io::ErrorKind;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -13,11 +14,13 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
+use ureq::Timeout;
 
 use crate::phones::{Phone, SigningKeys};
 
 const CONTACT_FOR_APPLE: &str = env!("CARGO_PKG_REPOSITORY");
-const KEEP_FOR_AN_OFFLINE_PHONE_SECS: u64 = 4 * 3600;
+const KEEP_ALERT_FOR_AN_OFFLINE_PHONE: Duration = Duration::from_secs(4 * 3600);
+const NEVER_REPLACE_AN_ALERT_APPLE_KEEPS: Duration = Duration::ZERO;
 const SIGNED_TOKEN_LIFETIME: SignedDuration = SignedDuration::from_hours(12);
 const SIGNED_TOKEN_REUSE: SignedDuration = SignedDuration::from_hours(11);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,10 +29,11 @@ const RETRY_AFTER_NETWORK_ERROR: SignedDuration = SignedDuration::from_secs(15);
 const RETRY_AFTER_SERVER_ERROR: SignedDuration = SignedDuration::from_secs(30);
 
 const DECLARATIVE_WEB_PUSH: u32 = 8030;
+const HIDDEN_PUSH: &str = "hidden";
 const TOPIC_BYTES_THAT_FILL_ITS_32_CHARS: usize = 24;
 const TITLE_MAX_CHARS: usize = 100;
 const BODY_MAX_CHARS: usize = 300;
-const UNREAD_TAGS_MAX: usize = 100;
+const TAGS_MAX: usize = 100;
 
 const SALT_LEN: usize = 16;
 const RECORD_SIZE: u32 = 4096;
@@ -58,11 +62,6 @@ pub struct Push {
 }
 
 impl Push {
-    fn topic(&self) -> String {
-        let hash = digest(&SHA256, self.replaces_undelivered.as_bytes());
-        URL_SAFE_NO_PAD.encode(&hash.as_ref()[..TOPIC_BYTES_THAT_FILL_ITS_32_CHARS])
-    }
-
     fn payload(&self, app_url: &str, silent: bool) -> String {
         let mut notification = json!({
             "title": shorten(&self.title, TITLE_MAX_CHARS),
@@ -74,7 +73,7 @@ impl Push {
         let mut message = json!({ "web_push": DECLARATIVE_WEB_PUSH });
         if let Some(unread) = &self.unread {
             let tags = unread.tags();
-            let newest = &tags[tags.len().saturating_sub(UNREAD_TAGS_MAX)..];
+            let newest = newest(&tags);
             notification["data"] = json!({ "unread": newest, "lastId": unread.last_id });
             for place_some_ios_version_reads in [&mut message, &mut notification] {
                 place_some_ios_version_reads["mutable"] = json!(true);
@@ -84,6 +83,27 @@ impl Push {
         message["notification"] = notification;
         message.to_string()
     }
+}
+
+pub struct HiddenPush {
+    pub tags_to_close: Vec<String>,
+    pub unread_count: usize,
+}
+
+impl HiddenPush {
+    fn payload(&self) -> String {
+        json!({ "close": newest(&self.tags_to_close), "unreadCount": self.unread_count })
+            .to_string()
+    }
+}
+
+fn newest(tags: &[String]) -> &[String] {
+    &tags[tags.len().saturating_sub(TAGS_MAX)..]
+}
+
+fn topic(replaces_undelivered: &str) -> String {
+    let hash = digest(&SHA256, replaces_undelivered.as_bytes());
+    URL_SAFE_NO_PAD.encode(&hash.as_ref()[..TOPIC_BYTES_THAT_FILL_ITS_32_CHARS])
 }
 
 fn shorten(text: &str, max_chars: usize) -> String {
@@ -98,6 +118,7 @@ pub enum PushError {
     RetryLater {
         after: SignedDuration,
         reason: String,
+        may_have_arrived: bool,
     },
     PhoneGone,
     Refused(String),
@@ -114,8 +135,25 @@ fn error_for_answer(code: u16, answer: &str) -> PushError {
         429 | 500.. => PushError::RetryLater {
             after: RETRY_AFTER_SERVER_ERROR,
             reason,
+            may_have_arrived: false,
         },
         _ => PushError::Refused(reason),
+    }
+}
+
+fn request_may_have_arrived(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::Timeout(stage) => !matches!(stage, Timeout::Resolve | Timeout::Connect),
+        ureq::Error::Io(error) => matches!(
+            error.kind(),
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::TimedOut
+        ),
+        ureq::Error::Protocol(_) => true,
+        _ => false,
     }
 }
 
@@ -150,6 +188,7 @@ impl ApplePush {
         .map_err(|_| anyhow!("the saved keys do not belong together"))?;
         Ok(Self {
             agent: ureq::Agent::config_builder()
+                .timeout_resolve(Some(CONNECT_TIMEOUT))
                 .timeout_connect(Some(CONNECT_TIMEOUT))
                 .timeout_global(Some(REQUEST_TIMEOUT))
                 .http_status_as_error(false)
@@ -168,8 +207,30 @@ impl ApplePush {
         silent: bool,
         now: Timestamp,
     ) -> Result<(), PushError> {
-        let refused = |error: anyhow::Error| PushError::Refused(format!("{error:#}"));
         let payload = push.payload(phone.app_url().as_str(), silent);
+        let keep = KEEP_ALERT_FOR_AN_OFFLINE_PHONE;
+        self.post(phone, &payload, &push.replaces_undelivered, keep, now)
+    }
+
+    pub fn send_hidden(
+        &self,
+        phone: &Phone,
+        push: &HiddenPush,
+        now: Timestamp,
+    ) -> Result<(), PushError> {
+        let keep = NEVER_REPLACE_AN_ALERT_APPLE_KEEPS;
+        self.post(phone, &push.payload(), HIDDEN_PUSH, keep, now)
+    }
+
+    fn post(
+        &self,
+        phone: &Phone,
+        payload: &str,
+        replaces_undelivered: &str,
+        keep_for_an_offline_phone: Duration,
+        now: Timestamp,
+    ) -> Result<(), PushError> {
+        let refused = |error: anyhow::Error| PushError::Refused(format!("{error:#}"));
         let body = encrypt_for(phone, payload.as_bytes()).map_err(refused)?;
         let authorization = self
             .authorization(phone.endpoint().origin(), now)
@@ -180,13 +241,14 @@ impl ApplePush {
             .header("Authorization", authorization)
             .header("Content-Encoding", "aes128gcm")
             .header("Content-Type", "application/octet-stream")
-            .header("TTL", KEEP_FOR_AN_OFFLINE_PHONE_SECS.to_string())
+            .header("TTL", keep_for_an_offline_phone.as_secs().to_string())
             .header("Urgency", "high")
-            .header("Topic", push.topic())
+            .header("Topic", topic(replaces_undelivered))
             .send(&body[..])
             .map_err(|error| PushError::RetryLater {
                 after: RETRY_AFTER_NETWORK_ERROR,
                 reason: format!("cannot reach Apple: {error}"),
+                may_have_arrived: request_may_have_arrived(&error),
             })?;
         if response.status().is_success() {
             return Ok(());
@@ -355,6 +417,36 @@ mod tests {
         let payload = largest.payload(phone().app_url().as_str(), false);
         let body = encrypt_for(&phone(), payload.as_bytes()).unwrap();
         assert!(body.len() <= APPLE_MAX_BODY_BYTES, "{}", body.len());
+    }
+
+    #[test]
+    fn largest_hidden_push_fits_what_apple_accepts() {
+        let largest = HiddenPush {
+            tags_to_close: vec![u64::MAX.to_string(); 5000],
+            unread_count: usize::MAX,
+        };
+        let body = encrypt_for(&phone(), largest.payload().as_bytes()).unwrap();
+        assert!(body.len() <= APPLE_MAX_BODY_BYTES, "{}", body.len());
+    }
+
+    #[test]
+    fn only_a_request_that_never_left_is_known_not_to_have_arrived() {
+        let failed_with = |kind: ErrorKind| ureq::Error::Io(kind.into());
+        for never_left in [
+            ureq::Error::HostNotFound,
+            ureq::Error::Timeout(Timeout::Connect),
+            failed_with(ErrorKind::ConnectionRefused),
+            failed_with(ErrorKind::NetworkUnreachable),
+        ] {
+            assert!(!request_may_have_arrived(&never_left), "{never_left}");
+        }
+        for left in [
+            ureq::Error::Timeout(Timeout::Global),
+            ureq::Error::Timeout(Timeout::RecvResponse),
+            failed_with(ErrorKind::ConnectionReset),
+        ] {
+            assert!(request_may_have_arrived(&left), "{left}");
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@ const REFRESH_EVERY_MS = 10_000;
 const ANSWER_WAIT_MS = 8_000;
 const TEST_ANSWER_WAIT_MS = 60_000;
 const BRIEF_MESSAGE_MS = 8_000;
+const RENEWAL_WAIT_MS = 10_000;
 const DAY_MS = 86_400_000;
 
 const byId = (id) => document.getElementById(id);
@@ -168,14 +169,24 @@ function refreshIfVisible() {
   if (document.visibilityState === "visible") refresh();
 }
 
-function shareWithPc(subscription) {
-  const { endpoint, keys } = subscription.toJSON();
-  return callApi("/api/subscribe", {
-    endpoint,
-    p256dh: keys.p256dh,
-    auth: keys.auth,
-    appUrl: `${location.origin}/`,
+let endOfRenewal;
+
+function renewThrough(worker) {
+  endOfRenewal = new Promise((resolve) => {
+    navigator.serviceWorker.addEventListener("message", resolve, { once: true });
+    setTimeout(resolve, RENEWAL_WAIT_MS);
   });
+  worker.postMessage("renew");
+}
+
+async function shareWithPc(registration, subscription) {
+  const { endpoint, keys } = subscription.toJSON();
+  const replaces = await (await caches.match("/replaced-address"))?.text();
+  const phone = { replaces, endpoint, ...keys, appUrl: `${location.origin}/` };
+  const { mustRenew } = await callApi(replaces ? "/api/renew" : "/api/subscribe", phone);
+  if (replaces) await caches.delete("unfinished-renewal");
+  for (const warning of await registration.getNotifications({ tag: "renewal" })) warning.close();
+  if (mustRenew) renewThrough(registration.active);
 }
 
 function describeTest({ phones, accepted, problems }) {
@@ -187,11 +198,23 @@ function describeTest({ phones, accepted, problems }) {
 async function showAlertsStateOf(registration) {
   if (Notification.permission === "denied") return showOnly("alerts", "blocked");
   const subscription = await registration.pushManager.getSubscription();
-  if (!subscription) return showOnly("alerts", "off");
-  showOnly("alerts", "on");
-  await shareWithPc(subscription).catch((error) => {
+  showOnly("alerts", subscription ? "on" : "off");
+  return subscription;
+}
+
+const checkSubscription = oneAtATime(async () => {
+  const registration = await navigator.serviceWorker.ready;
+  const subscription = await showAlertsStateOf(registration);
+  if (!subscription) return;
+  await shareWithPc(registration, subscription).catch((error) => {
     if (!(error instanceof NoAnswer)) say(error.message, true);
   });
+});
+
+function catchUpIfVisible() {
+  if (document.visibilityState !== "visible") return;
+  refresh();
+  checkSubscription();
 }
 
 function listenToButtons(registration) {
@@ -210,12 +233,13 @@ function listenToButtons(registration) {
       if (Notification.permission === "denied") return showOnly("alerts", "blocked");
       throw new Error(`Couldn't turn on alerts: ${error.message}`);
     }
-    await shareWithPc(subscription);
+    await shareWithPc(registration, subscription);
     showOnly("alerts", "on");
   });
 
   onTap("test", async () => {
     say("Sending a test alert…");
+    await endOfRenewal;
     sayBriefly(describeTest(await callApi("/api/test", {}, TEST_ANSWER_WAIT_MS)));
   });
 
@@ -235,13 +259,14 @@ async function start() {
   showOnly("view", "app");
 
   setInterval(refreshIfVisible, REFRESH_EVERY_MS);
-  document.addEventListener("visibilitychange", refreshIfVisible);
+  document.addEventListener("visibilitychange", catchUpIfVisible);
   refresh();
 
   await navigator.serviceWorker.register("/sw.js");
   const registration = await navigator.serviceWorker.ready;
   listenToButtons(registration);
-  await showAlertsStateOf(registration);
+  navigator.serviceWorker.addEventListener("message", () => showAlertsStateOf(registration));
+  await checkSubscription();
 }
 
 start().catch((error) => say(error.message, true));
