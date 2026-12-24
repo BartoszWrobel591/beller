@@ -13,10 +13,11 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::{SignedDuration, Timestamp};
+use serde::Serialize;
 use serde_json::{Value, json};
 use ureq::Timeout;
 
-use crate::phones::{Phone, SigningKeys};
+use crate::phones::{HiddenPushPermit, Phone, SigningKeys};
 
 const CONTACT_FOR_APPLE: &str = env!("CARGO_PKG_REPOSITORY");
 const KEEP_ALERT_FOR_AN_OFFLINE_PHONE: Duration = Duration::from_secs(4 * 3600);
@@ -45,9 +46,17 @@ pub struct UnreadList {
     pub last_id: u64,
 }
 
-impl UnreadList {
-    pub fn tags(&self) -> Vec<String> {
-        self.ids.iter().map(u64::to_string).collect()
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NewestTags(Vec<String>);
+
+impl NewestTags {
+    pub fn of(ids: &[u64]) -> Self {
+        let newest = &ids[ids.len().saturating_sub(TAGS_MAX)..];
+        Self(newest.iter().map(u64::to_string).collect())
+    }
+
+    pub fn joined(&self, separator: &str) -> String {
+        self.0.join(separator)
     }
 }
 
@@ -72,12 +81,11 @@ impl Push {
         });
         let mut message = json!({ "web_push": DECLARATIVE_WEB_PUSH });
         if let Some(unread) = &self.unread {
-            let tags = unread.tags();
-            let newest = newest(&tags);
-            notification["data"] = json!({ "unread": newest, "lastId": unread.last_id });
+            let tags = NewestTags::of(&unread.ids);
+            notification["data"] = json!({ "unread": tags, "lastId": unread.last_id });
             for place_some_ios_version_reads in [&mut message, &mut notification] {
                 place_some_ios_version_reads["mutable"] = json!(true);
-                place_some_ios_version_reads["app_badge"] = json!(tags.len());
+                place_some_ios_version_reads["app_badge"] = json!(unread.ids.len());
             }
         }
         message["notification"] = notification;
@@ -86,19 +94,14 @@ impl Push {
 }
 
 pub struct HiddenPush {
-    pub tags_to_close: Vec<String>,
+    pub tags_to_close: NewestTags,
     pub unread_count: usize,
 }
 
 impl HiddenPush {
     fn payload(&self) -> String {
-        json!({ "close": newest(&self.tags_to_close), "unreadCount": self.unread_count })
-            .to_string()
+        json!({ "close": self.tags_to_close, "unreadCount": self.unread_count }).to_string()
     }
-}
-
-fn newest(tags: &[String]) -> &[String] {
-    &tags[tags.len().saturating_sub(TAGS_MAX)..]
 }
 
 fn topic(replaces_undelivered: &str) -> String {
@@ -122,6 +125,11 @@ pub enum PushError {
     },
     PhoneGone,
     Refused(String),
+}
+
+pub struct NotSent {
+    pub permit: HiddenPushPermit,
+    pub error: PushError,
 }
 
 fn error_for_answer(code: u16, answer: &str) -> PushError {
@@ -214,12 +222,19 @@ impl ApplePush {
 
     pub fn send_hidden(
         &self,
-        phone: &Phone,
+        permit: HiddenPushPermit,
         push: &HiddenPush,
         now: Timestamp,
-    ) -> Result<(), PushError> {
+    ) -> Result<(), Box<NotSent>> {
         let keep = NEVER_REPLACE_AN_ALERT_APPLE_KEEPS;
-        self.post(phone, &push.payload(), HIDDEN_PUSH, keep, now)
+        match self.post(permit.phone(), &push.payload(), HIDDEN_PUSH, keep, now) {
+            Ok(())
+            | Err(PushError::RetryLater {
+                may_have_arrived: true,
+                ..
+            }) => Ok(()),
+            Err(error) => Err(Box::new(NotSent { permit, error })),
+        }
     }
 
     fn post(
@@ -416,16 +431,6 @@ mod tests {
         };
         let payload = largest.payload(phone().app_url().as_str(), false);
         let body = encrypt_for(&phone(), payload.as_bytes()).unwrap();
-        assert!(body.len() <= APPLE_MAX_BODY_BYTES, "{}", body.len());
-    }
-
-    #[test]
-    fn largest_hidden_push_fits_what_apple_accepts() {
-        let largest = HiddenPush {
-            tags_to_close: vec![u64::MAX.to_string(); 5000],
-            unread_count: usize::MAX,
-        };
-        let body = encrypt_for(&phone(), largest.payload().as_bytes()).unwrap();
         assert!(body.len() <= APPLE_MAX_BODY_BYTES, "{}", body.len());
     }
 

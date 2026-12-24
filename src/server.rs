@@ -23,7 +23,7 @@ use tokio::net::TcpListener;
 use tokio::runtime;
 use tokio::task::spawn_blocking;
 
-use crate::alerts::{Alert, Alerts, Endpoint, TIME_TO_RENEW, ToPhones, send_test_alert};
+use crate::alerts::{Alert, Alerts, Endpoint, ToPhones, send_test_alert};
 use crate::phones::{Phone, UncheckedPhone};
 
 const MAX_BODY_BYTES: usize = 10_000;
@@ -207,11 +207,10 @@ async fn subscribe(State(app): State<Arc<App>>, Json(phone): Json<UncheckedPhone
 
 fn renewal_request(app: &App, endpoint: &Endpoint) -> Json<Value> {
     let must_renew = app.alerts.service.phones.must_renew(endpoint);
-    if must_renew {
-        let now = Timestamp::now();
-        app.alerts.expect_renewal(endpoint, TIME_TO_RENEW, now);
+    if let Some(phone) = must_renew {
+        app.alerts.expect_renewal(phone, Timestamp::now());
     }
-    Json(json!({ "mustRenew": must_renew }))
+    Json(json!({ "mustRenew": must_renew.is_some() }))
 }
 
 fn checked(phone: UncheckedPhone) -> Result<Phone, Refusal> {
@@ -295,14 +294,18 @@ mod tests {
         assert!(!is_asked("/api/subscribe", &old));
         let endpoint = old["endpoint"].as_str().unwrap();
         let phones = &app.alerts.service.phones;
-        phones.use_up_readiness(endpoint).unwrap();
+        assert!(phones.take_permit(phones.ids()[0]).unwrap().is_some());
         assert!(is_asked("/api/subscribe", &old));
 
         renewed["replaces"] = json!(endpoint);
         assert!(!is_asked("/api/renew", &renewed));
         assert!(!is_asked("/api/subscribe", &renewed));
         assert!(!is_asked("/api/subscribe", &old));
-        assert_eq!(phones.all(), [renewed_phone()]);
+        let subscriptions = phones
+            .ids()
+            .into_iter()
+            .map(|id| phones.current_subscription(id));
+        assert_eq!(subscriptions.collect::<Vec<_>>(), [Some(renewed_phone())]);
     }
 
     #[test]
