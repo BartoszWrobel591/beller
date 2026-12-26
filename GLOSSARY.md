@@ -15,7 +15,7 @@
 | Badge | The number on the app's icon: how many threads are unread. It changes when an alert or a hidden push arrives or the app opens. |
 | Baseline read | The first successful read after a start or after an outage. It records what exists and announces nothing. |
 | Card | A secret prompt or sign-in link shown in the thread. A secret card asks while its run is active; a sign-in link asks until a later run completes or the user writes again. |
-| Check | One pass of the loop: read the database, apply the rules, queue new alerts, mark read ones and queue hidden pushes to close them. It runs every second, and also as soon as a held notice is due. |
+| Check | One pass of the loop: read the database, apply the rules, queue new alerts and mark read ones. It runs every second. |
 | Child user request | What a subagent or side chat needs from the user. A subagent's plain questions go to the agent that started it, so they do not count. |
 | Commit mark | What changes with every commit to T3 Code's database: the header of its WAL index, which SQLite itself compares, and which files it belongs to. It is taken before a read, while no connection is open. While it stays the same, the last reading is used again. Without a WAL there is no mark, and every check reads. |
 | Completed silently | The run completed with nothing to announce: the user stopped it, or it was a scheduled check that said nothing. |
@@ -23,13 +23,12 @@
 | Contract violation | Data that no longer matches the contract. The read fails with a short reason instead of guessing. |
 | Current run | The active run if there is one, otherwise the presented run. Its status is the thread's status. |
 | Default settings | The settings file written the first time the program runs, with its explanations for the user. A setting missing from the user's file is taken from it. |
-| Delivery | One alert or hidden push on its way to one phone. Its errand says which alert to show or which ones to close. Deliveries wait in the outbox, oldest first, and are sent on a thread of their own, so a slow answer from Apple does not hold up the checks. |
+| Delivery | One alert on its way to one phone. Deliveries wait in the outbox, oldest first, and are sent on a thread of their own, so a slow answer from Apple does not hold up the checks. |
 | Handled end | The end of the latest run that was announced, seen or left out. Only a run that ended later is news. |
 | Handled request | A user request that was announced, or seen before it had to be. It is not announced again while it is pending. |
 | Happened at | When the thing a notice tells about took place. The thread is read once it was last seen at or after this time. |
-| Held until | When a notice that waits for a report is due, because the report has had time to arrive. |
 | Held work | Ended work that is not announced yet because of background work. Seeing the thread during that time does not count as seeing it done. |
-| Hidden push | A push that shows nothing. It tells the worker which alerts to close and how many are unread. iOS ends a subscription at its third hidden push, so a phone gets one only when it is ready. Apple never keeps it for an offline phone, because it would take the place of an alert. |
+| Hidden push | A push that shows nothing. It tells the worker which alerts to close and how many are unread. iOS ends a subscription at its third hidden push, so sending one takes a permit. It never waits in the outbox: it is made when no alert waits there and read alerts are still on the phones. Apple never keeps it for an offline phone, because it would take the place of an alert. |
 | History | The last 200 alerts, including those about the notifier. The unread alerts are the ones in it still marked unread, and those are never dropped. |
 | Idle | The status of a thread that has no run at all. |
 | Idle compaction | A run T3 Code starts by itself to shrink a long conversation. It is not the user's work. |
@@ -39,8 +38,9 @@
 | Notice | The decision to tell the user something about a thread. |
 | Notifier | Beller's program on the computer, as opposed to the app on the phone. |
 | Outbox | The in-memory queue of deliveries. A delivery is dropped when its thread is read, its phone is forgotten, or after six hours undelivered. |
-| Phone | A device that turned alerts on: its subscription and the address of the app on it. |
-| Phone gone | Apple answered that the phone no longer takes alerts. The phone is forgotten. |
+| Permit | The right to send one hidden push to a ready phone. Taking it is saved first, and sending uses it up. It is given back only when the push surely never left. |
+| Phone | A device that turned alerts on: its current subscription and the address of the app on it. It stays the same phone when its subscription is renewed. |
+| Phone gone | Apple answered that a subscription no longer takes alerts. It is forgotten, and so is the phone unless it has a newer one. |
 | Presented run | The newest visible run, leaving out a queued message being held and a run cancelled before it started. |
 | Provider-native subagent | A subagent the provider runs inside its own session. It never asks the user anything through T3 Code. |
 | Question | A pending request in which the agent asked the user something. |

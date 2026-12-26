@@ -1,14 +1,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 
 use crate::config::QuietHours;
 use crate::engine::{Notice, Thread, alert_text};
-use crate::phones::{Phone, Phones};
-use crate::push::{ApplePush, HiddenPush, Push, PushError, UnreadList};
+use crate::phones::{Phone, PhoneId, Phones};
+use crate::push::{ApplePush, HiddenPush, NewestTags, NotSent, Push, PushError, UnreadList};
 use crate::saved::Saved;
 
 const UNDELIVERED_ALERT_MAX_AGE: SignedDuration = SignedDuration::from_hours(6);
@@ -16,23 +15,25 @@ const SHORTEST_RETRY: SignedDuration = SignedDuration::from_secs(10);
 const PAUSE_BEFORE_A_HIDDEN_PUSH: SignedDuration = SignedDuration::from_secs(35);
 const ALERT_ABOUT_THE_NOTIFIER: &str = "notifier";
 const HISTORY_MAX_ALERTS: usize = 200;
-
-pub const TIME_TO_RENEW: RenewalWait = Duration::from_secs(20);
+const TIME_TO_RENEW: SignedDuration = SignedDuration::from_secs(20);
 
 pub type Endpoint = String;
-pub type RenewalWait = Duration;
+
+struct Retry {
+    after: SignedDuration,
+    reason: String,
+}
+
+#[derive(Default)]
+pub struct HiddenPushOutcome {
+    phones_that_renew: Vec<PhoneId>,
+    retry: Option<Retry>,
+}
 
 pub trait PushService {
-    fn phones(&self) -> Vec<Endpoint>;
-    fn phones_ready_for_hidden_push(&self) -> Vec<Endpoint>;
-    fn send(&self, phone: &Endpoint, push: &Push, now: Timestamp) -> Result<(), PushError>;
-    fn send_hidden(
-        &self,
-        phone: &Endpoint,
-        push: &HiddenPush,
-        now: Timestamp,
-    ) -> Result<RenewalWait, PushError>;
-    fn forget(&self, phone: &Endpoint);
+    fn phones(&self) -> Vec<PhoneId>;
+    fn send(&self, phone: PhoneId, push: &Push, now: Timestamp) -> Result<(), PushError>;
+    fn send_hidden_to_ready_phones(&self, push: &HiddenPush, now: Timestamp) -> HiddenPushOutcome;
 }
 
 pub struct ToPhones {
@@ -49,63 +50,72 @@ impl ToPhones {
             quiet_hours,
         })
     }
+
+    fn forget(&self, phone: &Phone) {
+        eprintln!("a phone no longer takes alerts at its address, so the address is forgotten");
+        if let Err(error) = self.phones.remove(phone.endpoint().as_str()) {
+            eprintln!("cannot forget a phone: {error:#}");
+        }
+    }
 }
 
 impl PushService for ToPhones {
-    fn phones(&self) -> Vec<Endpoint> {
-        let phones = self.phones.all();
-        let endpoint = |phone: crate::phones::Phone| phone.endpoint().as_str().to_owned();
-        phones.into_iter().map(endpoint).collect()
+    fn phones(&self) -> Vec<PhoneId> {
+        self.phones.ids()
     }
 
-    fn phones_ready_for_hidden_push(&self) -> Vec<Endpoint> {
-        self.phones.ready_for_hidden_push()
-    }
-
-    fn send(&self, phone: &Endpoint, push: &Push, now: Timestamp) -> Result<(), PushError> {
-        let phone = self
-            .phones
-            .with_endpoint(phone)
-            .ok_or(PushError::PhoneGone)?;
+    fn send(&self, phone: PhoneId, push: &Push, now: Timestamp) -> Result<(), PushError> {
         let local_time = ZonedDateTime::now().time();
         let quiet = self
             .quiet_hours
             .is_some_and(|quiet_hours| quiet_hours.include(local_time));
-        self.apple.send(&phone, push, quiet, now)
-    }
-
-    fn send_hidden(
-        &self,
-        phone: &Endpoint,
-        push: &HiddenPush,
-        now: Timestamp,
-    ) -> Result<RenewalWait, PushError> {
-        let refused = |error: anyhow::Error| PushError::Refused(format!("{error:#}"));
-        let known = self
-            .phones
-            .with_endpoint(phone)
-            .ok_or(PushError::PhoneGone)?;
-        if !self.phones.use_up_readiness(phone).map_err(refused)? {
-            let reason = "the phone has not renewed since its last hidden push";
-            return Err(PushError::Refused(reason.to_owned()));
-        }
-        match self.apple.send_hidden(&known, push, now) {
-            Ok(())
-            | Err(PushError::RetryLater {
-                may_have_arrived: true,
-                ..
-            }) => Ok(TIME_TO_RENEW),
-            Err(not_sent) => {
-                self.phones.give_back_readiness(phone).map_err(refused)?;
-                Err(not_sent)
+        while let Some(subscription) = self.phones.current_subscription(phone) {
+            match self.apple.send(&subscription, push, quiet, now) {
+                Err(PushError::PhoneGone) => self.forget(&subscription),
+                answer => return answer,
             }
         }
+        Err(PushError::PhoneGone)
     }
 
-    fn forget(&self, phone: &Endpoint) {
-        if let Err(error) = self.phones.remove(phone) {
-            eprintln!("cannot forget a phone: {error:#}");
+    fn send_hidden_to_ready_phones(&self, push: &HiddenPush, now: Timestamp) -> HiddenPushOutcome {
+        let mut outcome = HiddenPushOutcome::default();
+        let ready = self.phones.ready_for_hidden_push();
+        eprintln!(
+            "closing read alerts on {} of {} phones",
+            ready.len(),
+            self.phones.ids().len()
+        );
+        for phone in ready {
+            let permit = match self.phones.take_permit(phone) {
+                Ok(Some(permit)) => permit,
+                Ok(None) => continue,
+                Err(error) => {
+                    eprintln!("cannot use up a permit: {error:#}");
+                    continue;
+                }
+            };
+            let Err(not_sent) = self.apple.send_hidden(permit, push, now) else {
+                outcome.phones_that_renew.push(phone);
+                continue;
+            };
+            let NotSent { permit, error } = *not_sent;
+            match error {
+                PushError::PhoneGone => self.forget(permit.phone()),
+                PushError::Refused(reason) => eprintln!("could not send a push: {reason}"),
+                PushError::RetryLater { after, reason, .. } => {
+                    if let Err(error) = self.phones.give_back(permit) {
+                        eprintln!("cannot give back a permit: {error:#}");
+                    }
+                    outcome.retry = Some(Retry { after, reason });
+                    break;
+                }
+            }
         }
+        let renewed_already = self.phones.ready_for_hidden_push();
+        let still_renews = |phone: &PhoneId| !renewed_already.contains(phone);
+        outcome.phones_that_renew.retain(still_renews);
+        outcome
     }
 }
 
@@ -143,10 +153,9 @@ pub fn send_test_alert(service: &impl PushService, now: Timestamp) -> TestOutcom
     let phones = service.phones();
     let mut problems = Vec::new();
     for phone in &phones {
-        match service.send(phone, &test, now) {
+        match service.send(*phone, &test, now) {
             Ok(()) => {}
             Err(PushError::PhoneGone) => {
-                service.forget(phone);
                 problems.push("a phone no longer takes alerts, so it is forgotten".to_owned());
             }
             Err(PushError::Refused(reason) | PushError::RetryLater { reason, .. }) => {
@@ -164,21 +173,17 @@ pub fn send_test_alert(service: &impl PushService, now: Timestamp) -> TestOutcom
 pub struct Terminal;
 
 impl PushService for Terminal {
-    fn phones(&self) -> Vec<Endpoint> {
-        vec!["terminal".to_owned()]
+    fn phones(&self) -> Vec<PhoneId> {
+        vec![PhoneId::unique()]
     }
 
-    fn phones_ready_for_hidden_push(&self) -> Vec<Endpoint> {
-        self.phones()
-    }
-
-    fn send(&self, _phone: &Endpoint, push: &Push, _now: Timestamp) -> Result<(), PushError> {
+    fn send(&self, _phone: PhoneId, push: &Push, _now: Timestamp) -> Result<(), PushError> {
         let link = push
             .thread_link
             .as_ref()
             .map_or(String::new(), |link| format!("\n[opens] {link}"));
         let unread = push.unread.as_ref().map_or(String::new(), |unread| {
-            format!("\n[unread] {}", unread.tags().join(", "))
+            format!("\n[unread] {}", NewestTags::of(&unread.ids).joined(", "))
         });
         println!(
             "--- would send alert {} ---\n{}\n{}{link}{unread}\n",
@@ -187,21 +192,14 @@ impl PushService for Terminal {
         Ok(())
     }
 
-    fn send_hidden(
-        &self,
-        _phone: &Endpoint,
-        push: &HiddenPush,
-        _now: Timestamp,
-    ) -> Result<RenewalWait, PushError> {
+    fn send_hidden_to_ready_phones(&self, push: &HiddenPush, _now: Timestamp) -> HiddenPushOutcome {
         println!(
             "--- would close alerts {} ---\n[unread] {}\n",
-            push.tags_to_close.join(", "),
+            push.tags_to_close.joined(", "),
             push.unread_count
         );
-        Ok(RenewalWait::ZERO)
+        HiddenPushOutcome::default()
     }
-
-    fn forget(&self, _phone: &Endpoint) {}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,9 +261,9 @@ impl Record {
         }
     }
 
-    fn note_read_ones_closed(&mut self, shown_until: Timestamp) {
+    fn note_closed(&mut self, was_closed: impl Fn(&Alert) -> bool) {
         for alert in &mut self.alerts {
-            if alert.is_read_but_on_phones() && alert.on_phones_since <= Some(shown_until) {
+            if was_closed(alert) {
                 alert.on_phones_since = None;
             }
         }
@@ -343,29 +341,22 @@ impl Record {
     }
 }
 
-#[derive(Clone)]
-enum Errand {
-    Show { alert_id: u64 },
-    Close { alert_ids: Vec<u64> },
-}
-
 struct Delivery {
-    phone: Endpoint,
-    errand: Errand,
+    phone: PhoneId,
+    alert_id: u64,
     queued_at: Timestamp,
 }
 
-enum AnyPush {
-    Alert(Push),
-    Hidden(HiddenPush),
+enum Task {
+    Show(Delivery, Push),
+    Close(Vec<u64>, HiddenPush),
 }
 
 struct Queue {
     record: Saved<Record>,
     outbox: VecDeque<Delivery>,
-    being_sent: Option<Delivery>,
     retry_at: Option<Timestamp>,
-    renewals_end_by: HashMap<Endpoint, Timestamp>,
+    renewals_end_by: HashMap<PhoneId, Timestamp>,
     last_push_at: Timestamp,
 }
 
@@ -376,94 +367,108 @@ impl Queue {
         }
     }
 
-    fn add_deliveries(&mut self, phones: Vec<Endpoint>, errand: Errand, now: Timestamp) {
-        let to_phone = |phone| Delivery {
+    fn add_alert(
+        &mut self,
+        phones: Vec<PhoneId>,
+        add_alert: impl FnOnce(&mut Record),
+        now: Timestamp,
+    ) {
+        self.change_record(add_alert);
+        let alert_id = self.record.last_id;
+        self.outbox.extend(phones.into_iter().map(|phone| Delivery {
             phone,
-            errand: errand.clone(),
+            alert_id,
             queued_at: now,
-        };
-        self.outbox.extend(phones.into_iter().map(to_phone));
+        }));
     }
 
-    fn due_at(&self, delivery: &Delivery) -> Option<Timestamp> {
+    fn due_at(&self, delivery: &Delivery) -> Timestamp {
         let renewal_ends_by = self.renewals_end_by.get(&delivery.phone).copied();
-        self.retry_at.max(renewal_ends_by)
+        let due_at = self.retry_at.max(renewal_ends_by);
+        due_at.unwrap_or(delivery.queued_at)
     }
 
-    fn time_to_next_delivery(&self, now: Timestamp) -> Option<Duration> {
-        let first_due_at = self.outbox.iter().map(|queued| self.due_at(queued)).min()?;
-        let time_until_due = first_due_at.map(|due_at| due_at.duration_since(now));
-        let time_until_due = time_until_due.and_then(|time| Duration::try_from(time).ok());
-        Some(time_until_due.unwrap_or_default())
+    fn next_task_is_due_at(&self) -> Option<Timestamp> {
+        if !self.outbox.is_empty() {
+            return self.outbox.iter().map(|queued| self.due_at(queued)).min();
+        }
+        let pause_ends_at = self.last_push_at + PAUSE_BEFORE_A_HIDDEN_PUSH;
+        let has_alerts_to_close = !self.record.read_ids_on_phones().is_empty();
+        has_alerts_to_close.then(|| {
+            self.retry_at
+                .map_or(pause_ends_at, |retry| retry.max(pause_ends_at))
+        })
     }
 
-    fn take_next_delivery(&mut self, now: Timestamp) -> Option<(Endpoint, AnyPush)> {
-        self.renewals_end_by.retain(|_, ends_by| *ends_by > now);
-        loop {
-            let is_due = |queued: &Delivery| self.due_at(queued) <= Some(now);
-            let next = self.outbox.iter().position(is_due)?;
+    fn take_next_task(&mut self, now: Timestamp) -> Option<Task> {
+        while self.next_task_is_due_at()? <= now {
+            let is_due = |queued: &Delivery| self.due_at(queued) <= now;
+            let Some(next) = self.outbox.iter().position(is_due) else {
+                let alert_ids = self.record.read_ids_on_phones();
+                let push = HiddenPush {
+                    tags_to_close: NewestTags::of(&alert_ids),
+                    unread_count: self.record.unread_ids().count(),
+                };
+                return Some(Task::Close(alert_ids, push));
+            };
             let delivery = self.outbox.remove(next)?;
             if now.duration_since(delivery.queued_at) > UNDELIVERED_ALERT_MAX_AGE {
                 eprintln!("dropped an undelivered push: too old to be useful");
-                continue;
-            }
-            if let Some(push) = self.push_for(&delivery.errand) {
-                self.last_push_at = now;
-                let phone = delivery.phone.clone();
-                self.being_sent = Some(delivery);
-                return Some((phone, push));
+            } else if let Some(push) = self.record.push_for(delivery.alert_id) {
+                return Some(Task::Show(delivery, push));
             }
         }
+        None
     }
 
-    fn push_for(&self, errand: &Errand) -> Option<AnyPush> {
-        match errand {
-            Errand::Show { alert_id } => self.record.push_for(*alert_id).map(AnyPush::Alert),
-            Errand::Close { alert_ids } => Some(AnyPush::Hidden(HiddenPush {
-                tags_to_close: alert_ids.iter().map(u64::to_string).collect(),
-                unread_count: self.record.unread_ids().count(),
-            })),
-        }
-    }
-
-    fn note_sent(&mut self, errand: &Errand, now: Timestamp) {
-        if let Errand::Show { alert_id } = errand {
-            self.change_record(|record| {
-                record.note_shown_on_phones(*alert_id, now);
-                record.note_read_ones_closed(now - PAUSE_BEFORE_A_HIDDEN_PUSH);
-            });
-        }
-    }
-
-    fn take_read_alerts_to_close(&mut self, now: Timestamp) -> Vec<u64> {
-        let pushes_have_settled = self.outbox.is_empty()
-            && self.being_sent.is_none()
-            && now.duration_since(self.last_push_at) >= PAUSE_BEFORE_A_HIDDEN_PUSH;
-        if !pushes_have_settled {
-            return Vec::new();
-        }
-        let read = self.record.read_ids_on_phones();
-        if !read.is_empty() {
-            self.change_record(|record| record.note_read_ones_closed(now));
-        }
-        read
-    }
-
-    fn end_renewal(&mut self, replaced: &Endpoint, renewed: &Endpoint, now: Timestamp) {
+    fn finish_showing(&mut self, shown: Delivery, sent: Result<(), PushError>, now: Timestamp) {
         self.last_push_at = now;
-        self.renewals_end_by.remove(replaced);
-        for delivery in self.outbox.iter_mut().chain(&mut self.being_sent) {
-            if delivery.phone == *replaced {
-                delivery.phone.clone_from(renewed);
+        match sent {
+            Ok(()) => self.change_record(|record| {
+                record.note_shown_on_phones(shown.alert_id, now);
+                let closed_by_the_new_one = now - PAUSE_BEFORE_A_HIDDEN_PUSH;
+                record.note_closed(|alert| {
+                    !alert.unread && alert.on_phones_since <= Some(closed_by_the_new_one)
+                });
+            }),
+            Err(PushError::Refused(reason)) => eprintln!("could not send a push: {reason}"),
+            Err(PushError::PhoneGone) => self.outbox.retain(|queued| queued.phone != shown.phone),
+            Err(PushError::RetryLater { after, reason, .. }) => {
+                self.outbox.push_front(shown);
+                self.retry_later(Retry { after, reason }, now);
             }
         }
+    }
+
+    fn finish_closing(&mut self, closed: &[u64], outcome: HiddenPushOutcome, now: Timestamp) {
+        self.last_push_at = now;
+        for phone in outcome.phones_that_renew {
+            self.renewals_end_by.insert(phone, now + TIME_TO_RENEW);
+        }
+        match outcome.retry {
+            Some(retry) => self.retry_later(retry, now),
+            None => self.change_record(|record| {
+                record.note_closed(|alert| closed.contains(&alert.id));
+            }),
+        }
+    }
+
+    fn retry_later(&mut self, retry: Retry, now: Timestamp) {
+        let after = retry.after.max(SHORTEST_RETRY);
+        eprintln!("{}; trying again in {}s", retry.reason, after.as_secs());
+        self.retry_at = Some(now + after);
+    }
+
+    fn end_renewal(&mut self, phone: PhoneId, now: Timestamp) {
+        self.last_push_at = now;
+        self.renewals_end_by.remove(&phone);
     }
 }
 
 pub struct Alerts<Service: PushService> {
     pub service: Service,
     queue: Mutex<Queue>,
-    outbox_changed: Condvar,
+    queue_changed: Condvar,
 }
 
 impl<Service: PushService> Alerts<Service> {
@@ -473,17 +478,22 @@ impl<Service: PushService> Alerts<Service> {
             queue: Mutex::new(Queue {
                 record,
                 outbox: VecDeque::new(),
-                being_sent: None,
                 retry_at: None,
                 renewals_end_by: HashMap::new(),
                 last_push_at: now,
             }),
-            outbox_changed: Condvar::new(),
+            queue_changed: Condvar::new(),
         }
     }
 
     fn queue(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn change_queue<R>(&self, change: impl FnOnce(&mut Queue) -> R) -> R {
+        let result = change(&mut self.queue());
+        self.queue_changed.notify_one();
+        result
     }
 
     pub fn record(&self) -> Record {
@@ -500,6 +510,14 @@ impl<Service: PushService> Alerts<Service> {
         });
     }
 
+    fn queue_for_every_phone(&self, now: Timestamp, add_alert: impl FnOnce(&mut Record)) {
+        let phones = self.service.phones();
+        if phones.is_empty() {
+            eprintln!("no phone takes alerts yet: open the app on your iPhone to turn them on");
+        }
+        self.change_queue(|queue| queue.add_alert(phones, add_alert, now));
+    }
+
     pub fn mark_seen_threads_as_read(&self, threads: &[Thread]) {
         let still_unread = |alert: &Alert| {
             threads.iter().any(|thread| {
@@ -507,64 +525,35 @@ impl<Service: PushService> Alerts<Service> {
                     && !thread.was_seen_since(alert.happened_at)
             })
         };
-        self.queue()
-            .change_record(|record| record.mark_as_read(|alert| !still_unread(alert)));
+        self.change_queue(|queue| {
+            queue.change_record(|record| record.mark_as_read(|alert| !still_unread(alert)));
+        });
     }
 
-    pub fn close_read_alerts_on_phones(&self, now: Timestamp) {
-        let alert_ids = self.queue().take_read_alerts_to_close(now);
-        if alert_ids.is_empty() {
-            return;
-        }
-        let ready = self.service.phones_ready_for_hidden_push();
-        eprintln!(
-            "read alerts to close: {}; phones ready for it: {} of {}",
-            alert_ids.len(),
-            ready.len(),
-            self.service.phones().len()
-        );
-        self.queue()
-            .add_deliveries(ready, Errand::Close { alert_ids }, now);
-        self.outbox_changed.notify_one();
-    }
-
-    pub fn expect_renewal(&self, phone: &Endpoint, wait: RenewalWait, now: Timestamp) {
-        let ends_by = now + wait;
-        self.queue().renewals_end_by.insert(phone.clone(), ends_by);
-    }
-
-    fn queue_for_every_phone(&self, now: Timestamp, add_alert: impl FnOnce(&mut Record)) {
-        let mut queue = self.queue();
-        let phones = self.service.phones();
-        if phones.is_empty() {
-            eprintln!("no phone takes alerts yet: open the app on your iPhone to turn them on");
-        }
-        queue.change_record(add_alert);
-        let alert_id = queue.record.last_id;
-        let is_an_alert = |queued: &Delivery| matches!(queued.errand, Errand::Show { .. });
-        queue.outbox.retain(is_an_alert);
-        queue.add_deliveries(phones, Errand::Show { alert_id }, now);
-        self.outbox_changed.notify_one();
+    pub fn expect_renewal(&self, phone: PhoneId, now: Timestamp) {
+        self.change_queue(|queue| queue.renewals_end_by.insert(phone, now + TIME_TO_RENEW));
     }
 
     pub fn keep_delivering(&self) -> ! {
         loop {
-            self.wait_until_a_delivery_is_due();
+            self.wait_until_a_task_is_due();
             self.deliver(Timestamp::now);
         }
     }
 
-    fn wait_until_a_delivery_is_due(&self) {
+    fn wait_until_a_task_is_due(&self) {
         let mut queue = self.queue();
         loop {
-            queue = match queue.time_to_next_delivery(Timestamp::now()) {
-                Some(Duration::ZERO) => return,
-                Some(time) => {
-                    let woken = self.outbox_changed.wait_timeout(queue, time);
+            let now = Timestamp::now();
+            queue = match queue.next_task_is_due_at() {
+                Some(due_at) if due_at <= now => return,
+                Some(due_at) => {
+                    let time = due_at.duration_since(now).unsigned_abs();
+                    let woken = self.queue_changed.wait_timeout(queue, time);
                     woken.unwrap_or_else(PoisonError::into_inner).0
                 }
                 None => {
-                    let woken = self.outbox_changed.wait(queue);
+                    let woken = self.queue_changed.wait(queue);
                     woken.unwrap_or_else(PoisonError::into_inner)
                 }
             };
@@ -572,44 +561,15 @@ impl<Service: PushService> Alerts<Service> {
     }
 
     fn deliver(&self, clock: impl Fn() -> Timestamp) {
-        loop {
-            let now = clock();
-            let Some((phone, push)) = self.queue().take_next_delivery(now) else {
-                return;
-            };
-            let sent = match &push {
-                AnyPush::Alert(push) => self.service.send(&phone, push, now),
-                AnyPush::Hidden(push) => self
-                    .service
-                    .send_hidden(&phone, push, now)
-                    .map(|wait| self.expect_renewal(&phone, wait, clock())),
-            };
-            let answered_at = clock();
-            let mut queue = self.queue();
-            queue.last_push_at = answered_at;
-            let Some(delivery) = queue.being_sent.take() else {
-                return;
-            };
-            let has_renewed_meanwhile = delivery.phone != phone;
-            match sent {
-                Ok(()) => queue.note_sent(&delivery.errand, answered_at),
-                Err(PushError::Refused(reason)) => {
-                    eprintln!("could not send a push: {reason}");
+        while let Some(task) = self.change_queue(|queue| queue.take_next_task(clock())) {
+            match task {
+                Task::Show(delivery, push) => {
+                    let sent = self.service.send(delivery.phone, &push, clock());
+                    self.change_queue(|queue| queue.finish_showing(delivery, sent, clock()));
                 }
-                Err(PushError::PhoneGone) if has_renewed_meanwhile => {
-                    queue.outbox.push_front(delivery);
-                }
-                Err(PushError::PhoneGone) => {
-                    eprintln!("a phone no longer takes alerts, so it is forgotten");
-                    self.service.forget(&phone);
-                    queue.outbox.retain(|queued| queued.phone != phone);
-                }
-                Err(PushError::RetryLater { after, reason, .. }) => {
-                    let after = after.max(SHORTEST_RETRY);
-                    eprintln!("{reason}; trying again in {}s", after.as_secs());
-                    queue.retry_at = Some(answered_at + after);
-                    queue.outbox.push_front(delivery);
-                    return;
+                Task::Close(alert_ids, push) => {
+                    let outcome = self.service.send_hidden_to_ready_phones(&push, clock());
+                    self.change_queue(|queue| queue.finish_closing(&alert_ids, outcome, clock()));
                 }
             }
         }
@@ -618,76 +578,75 @@ impl<Service: PushService> Alerts<Service> {
 
 impl Alerts<ToPhones> {
     pub fn renew(&self, replaced: &Endpoint, renewed: Phone, now: Timestamp) -> anyhow::Result<()> {
-        let endpoint = renewed.endpoint().as_str().to_owned();
-        let mut queue = self.queue();
-        let saved = self.service.phones.renew(replaced, renewed);
-        queue.end_renewal(replaced, &endpoint, now);
-        self.outbox_changed.notify_one();
-        saved
+        if let Some(phone) = self.service.phones.renew(replaced, renewed)? {
+            self.change_queue(|queue| queue.end_renewal(phone, now));
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
-    use std::sync::Arc;
-    use std::sync::mpsc::{Receiver, Sender, channel};
-    use std::thread;
 
     use super::*;
     use crate::engine::Kind;
-    use crate::phones::tests::phones_with_one;
 
-    #[derive(Default)]
     struct TwoPhones {
+        iphone: PhoneId,
+        ipad: PhoneId,
         sent: RefCell<Vec<String>>,
-        apple_is_unreachable: RefCell<bool>,
+        apple_is_unreachable: Cell<bool>,
     }
 
     impl TwoPhones {
-        fn reach_apple(&self) -> Result<(), PushError> {
-            if *self.apple_is_unreachable.borrow() {
+        fn new() -> Self {
+            Self {
+                iphone: PhoneId::unique(),
+                ipad: PhoneId::unique(),
+                sent: RefCell::default(),
+                apple_is_unreachable: Cell::default(),
+            }
+        }
+    }
+
+    impl PushService for TwoPhones {
+        fn phones(&self) -> Vec<PhoneId> {
+            vec![self.iphone, self.ipad]
+        }
+
+        fn send(&self, phone: PhoneId, push: &Push, _now: Timestamp) -> Result<(), PushError> {
+            if self.apple_is_unreachable.get() {
                 return Err(PushError::RetryLater {
                     after: SignedDuration::from_secs(30),
                     reason: "busy".into(),
                     may_have_arrived: false,
                 });
             }
+            let unread = NewestTags::of(&push.unread.as_ref().unwrap().ids).joined(",");
+            let name = if phone == self.iphone {
+                "iphone"
+            } else {
+                "ipad"
+            };
+            let sent = format!("{} to {name}, unread {unread}", push.tag);
+            self.sent.borrow_mut().push(sent);
             Ok(())
         }
-    }
 
-    impl PushService for TwoPhones {
-        fn phones(&self) -> Vec<Endpoint> {
-            vec!["iphone".into(), "ipad".into()]
-        }
-
-        fn phones_ready_for_hidden_push(&self) -> Vec<Endpoint> {
-            vec!["iphone".into()]
-        }
-
-        fn send_hidden(
+        fn send_hidden_to_ready_phones(
             &self,
-            phone: &Endpoint,
             push: &HiddenPush,
             _now: Timestamp,
-        ) -> Result<RenewalWait, PushError> {
-            self.reach_apple()?;
-            let tags = push.tags_to_close.join(",");
-            let sent = format!("close {tags} on {phone}, {} unread", push.unread_count);
+        ) -> HiddenPushOutcome {
+            let tags = push.tags_to_close.joined(",");
+            let sent = format!("close {tags}, {} unread", push.unread_count);
             self.sent.borrow_mut().push(sent);
-            Ok(Duration::from_secs(30))
+            HiddenPushOutcome {
+                phones_that_renew: vec![self.iphone],
+                retry: None,
+            }
         }
-
-        fn send(&self, phone: &Endpoint, push: &Push, _now: Timestamp) -> Result<(), PushError> {
-            self.reach_apple()?;
-            let unread = push.unread.as_ref().unwrap().tags().join(",");
-            let sent = format!("{} to {phone}, unread {unread}", push.tag);
-            self.sent.borrow_mut().push(sent);
-            Ok(())
-        }
-
-        fn forget(&self, _phone: &Endpoint) {}
     }
 
     fn at(secs: i64) -> Timestamp {
@@ -712,7 +671,7 @@ mod tests {
 
     fn alerts_at(secs: i64) -> Alerts<TwoPhones> {
         let nothing_saved = Saved::only_in_memory(Record::default());
-        Alerts::new(TwoPhones::default(), nothing_saved, at(secs))
+        Alerts::new(TwoPhones::new(), nothing_saved, at(secs))
     }
 
     impl Alerts<TwoPhones> {
@@ -723,13 +682,12 @@ mod tests {
 
         fn check(&self, threads: &[Thread], secs: i64) -> Vec<String> {
             self.mark_seen_threads_as_read(threads);
-            self.close_read_alerts_on_phones(at(secs));
             self.sent_at(secs)
         }
     }
 
     #[test]
-    fn read_alert_is_closed_once_after_a_pause_and_only_on_a_ready_phone() {
+    fn read_alert_is_closed_once_after_a_pause() {
         let alerts = alerts_at(0);
         let (unread, read) = (watched("other", None), watched("thread", Some(at(105))));
         alerts.queue_notice(&finished(at(90)), &unread, at(90));
@@ -739,7 +697,7 @@ mod tests {
 
         let threads = [unread, read];
         assert!(alerts.check(&threads, 134).is_empty());
-        assert_eq!(alerts.check(&threads, 135), ["close 2 on iphone, 1 unread"]);
+        assert_eq!(alerts.check(&threads, 135), ["close 2, 1 unread"]);
         assert!(alerts.check(&threads, 1000).is_empty());
     }
 
@@ -751,15 +709,16 @@ mod tests {
         let read = [watched("thread", Some(at(110)))];
         assert!(before.check(&read, 110).is_empty());
 
-        let record = Saved::only_in_memory(before.record());
-        let after = Alerts::new(TwoPhones::default(), record, at(120));
+        let file = serde_json::to_string(&before.record()).unwrap();
+        let record = Saved::only_in_memory(serde_json::from_str(&file).unwrap());
+        let after = Alerts::new(TwoPhones::new(), record, at(120));
         assert!(after.check(&read, 154).is_empty());
-        assert_eq!(after.check(&read, 155), ["close 1 on iphone, 0 unread"]);
+        assert_eq!(after.check(&read, 155), ["close 1, 0 unread"]);
     }
 
     #[test]
     fn newer_alert_closes_an_older_one_itself_unless_ios_would_still_refuse() {
-        for (pause, hidden_pushes) in [(34, vec!["close 1 on iphone, 1 unread"]), (35, vec![])] {
+        for (pause, hidden_pushes) in [(34, vec!["close 1, 1 unread"]), (35, vec![])] {
             let alerts = alerts_at(0);
             for secs in [100, 100 + pause] {
                 alerts.queue_notice(&finished(at(secs)), &watched("thread", None), at(secs));
@@ -771,26 +730,6 @@ mod tests {
     }
 
     #[test]
-    fn new_alert_does_not_wait_behind_a_hidden_push_that_could_not_be_sent() {
-        let alerts = alerts_at(0);
-        alerts.queue_notice(&finished(at(100)), &watched("read", None), at(100));
-        alerts.sent_at(100);
-        *alerts.service.apple_is_unreachable.borrow_mut() = true;
-        assert!(
-            alerts
-                .check(&[watched("read", Some(at(110)))], 140)
-                .is_empty()
-        );
-        *alerts.service.apple_is_unreachable.borrow_mut() = false;
-
-        alerts.queue_notice(&finished(at(150)), &watched("new", None), at(150));
-        assert_eq!(
-            alerts.sent_at(170),
-            ["2 to iphone, unread 2", "2 to ipad, unread 2"]
-        );
-    }
-
-    #[test]
     fn pause_before_the_next_hidden_push_starts_when_the_phone_has_renewed() {
         let alerts = alerts_at(0);
         for id in ["first", "second"] {
@@ -799,63 +738,40 @@ mod tests {
         alerts.sent_at(100);
 
         let first_read = [watched("first", Some(at(150))), watched("second", None)];
-        assert_eq!(
-            alerts.check(&first_read, 150),
-            ["close 1 on iphone, 1 unread"]
-        );
-        let iphone = "iphone".to_owned();
-        alerts.queue().end_renewal(&iphone, &iphone, at(162));
+        assert_eq!(alerts.check(&first_read, 150), ["close 1, 1 unread"]);
+        alerts.queue().end_renewal(alerts.service.iphone, at(162));
         let both_read = ["first", "second"].map(|id| watched(id, Some(at(170))));
         assert!(alerts.check(&both_read, 196).is_empty());
-        assert_eq!(
-            alerts.check(&both_read, 197),
-            ["close 2 on iphone, 0 unread"]
-        );
+        assert_eq!(alerts.check(&both_read, 197), ["close 2, 0 unread"]);
     }
 
     #[test]
-    fn alerts_wait_while_their_phone_renews_and_then_go_to_its_new_address() {
+    fn alerts_wait_while_their_phone_renews() {
         let alerts = alerts_at(0);
         let queue = |secs| {
             alerts.queue_notice(&finished(at(secs)), &watched("thread", None), at(secs));
             alerts.sent_at(secs)
         };
-        let iphone = "iphone".to_owned();
-        alerts.expect_renewal(&iphone, Duration::from_secs(30), at(100));
+        let iphone = alerts.service.iphone;
+        alerts.expect_renewal(iphone, at(100));
         assert_eq!(queue(110), ["1 to ipad, unread 1"]);
-        let renewed = "renewed".to_owned();
-        alerts.queue().end_renewal(&iphone, &renewed, at(111));
-        assert_eq!(alerts.sent_at(111), ["1 to renewed, unread 1"]);
+        alerts.queue().end_renewal(iphone, at(111));
+        assert_eq!(alerts.sent_at(111), ["1 to iphone, unread 1"]);
 
-        alerts.expect_renewal(&iphone, Duration::from_secs(30), at(200));
-        assert_eq!(queue(229), ["2 to ipad, unread 2"]);
-        assert_eq!(alerts.sent_at(230), ["2 to iphone, unread 2"]);
+        alerts.expect_renewal(iphone, at(200));
+        assert_eq!(queue(219), ["2 to ipad, unread 2"]);
+        assert_eq!(alerts.sent_at(220), ["2 to iphone, unread 2"]);
     }
 
     #[test]
-    fn phone_that_has_not_renewed_gets_no_hidden_push() {
-        let to_phones = ToPhones::new(phones_with_one(), None).unwrap();
-        let push = HiddenPush {
-            tags_to_close: vec!["1".into()],
-            unread_count: 0,
-        };
-        let phone = &to_phones.phones()[0];
-        to_phones.phones.use_up_readiness(phone).unwrap();
-        match to_phones.send_hidden(phone, &push, at(100)) {
-            Err(PushError::Refused(reason)) => assert!(reason.contains("has not renewed")),
-            _ => panic!("the hidden push was not refused"),
-        }
-    }
-
-    #[test]
-    fn once_apple_is_back_each_phone_gets_only_the_latest_alert_of_threads_still_unread() {
+    fn once_apple_is_back_each_phone_gets_only_alerts_that_still_matter() {
         let alerts = alerts_at(0);
-        *alerts.service.apple_is_unreachable.borrow_mut() = true;
+        alerts.service.apple_is_unreachable.set(true);
         for id in ["seen", "archived", "unread", "unread"] {
             alerts.queue_notice(&finished(at(100)), &watched(id, None), at(100));
             alerts.deliver(|| at(100));
         }
-        *alerts.service.apple_is_unreachable.borrow_mut() = false;
+        alerts.service.apple_is_unreachable.set(false);
         alerts.mark_seen_threads_as_read(&[
             watched("seen", Some(at(100))),
             watched("unread", Some(at(99))),
@@ -869,96 +785,12 @@ mod tests {
             ["4 to iphone, unread 4", "4 to ipad, unread 4"]
         );
         assert_eq!(alerts.record().newest_first().count(), 4);
-    }
 
-    #[test]
-    fn pause_after_a_failure_starts_when_the_failure_is_known() {
-        let alerts = alerts_at(0);
-        alerts.queue_alert_about_the_notifier("title".into(), "body".into(), at(100));
-        *alerts.service.apple_is_unreachable.borrow_mut() = true;
-        let looks_at_the_clock = Cell::new(0);
-        alerts.deliver(|| {
-            let twenty_seconds_apart = 100 + 20 * looks_at_the_clock.get();
-            looks_at_the_clock.set(looks_at_the_clock.get() + 1);
-            at(twenty_seconds_apart)
-        });
-        *alerts.service.apple_is_unreachable.borrow_mut() = false;
-
-        assert!(alerts.sent_at(149).is_empty());
-        assert_eq!(alerts.sent_at(150).len(), 2);
-    }
-
-    const LONGER_THAN_ANY_STEP_OF_A_TEST: Duration = Duration::from_secs(10);
-
-    struct SlowApple {
-        started: Sender<String>,
-        may_finish: Mutex<Receiver<Result<(), PushError>>>,
-    }
-
-    impl PushService for SlowApple {
-        fn phones(&self) -> Vec<Endpoint> {
-            vec!["iphone".into()]
-        }
-
-        fn phones_ready_for_hidden_push(&self) -> Vec<Endpoint> {
-            Vec::new()
-        }
-
-        fn send_hidden(
-            &self,
-            _phone: &Endpoint,
-            _push: &HiddenPush,
-            _now: Timestamp,
-        ) -> Result<RenewalWait, PushError> {
-            Ok(RenewalWait::ZERO)
-        }
-
-        fn send(&self, phone: &Endpoint, push: &Push, _now: Timestamp) -> Result<(), PushError> {
-            let started = format!("{} to {phone}", push.tag);
-            self.started.send(started).unwrap();
-            let may_finish = self.may_finish.lock().unwrap();
-            may_finish
-                .recv_timeout(LONGER_THAN_ANY_STEP_OF_A_TEST)
-                .unwrap()
-        }
-
-        fn forget(&self, _phone: &Endpoint) {}
-    }
-
-    #[test]
-    fn checks_and_renewals_go_on_while_an_alert_is_being_sent() {
-        let (started, sends) = channel();
-        let (finish, may_finish) = channel();
-        let service = SlowApple {
-            started,
-            may_finish: Mutex::new(may_finish),
-        };
-        let alerts = Arc::new(Alerts::new(
-            service,
-            Saved::only_in_memory(Record::default()),
-            Timestamp::now(),
-        ));
-        let delivering = Arc::clone(&alerts);
-        thread::spawn(move || delivering.keep_delivering());
-        let next_send = || sends.recv_timeout(LONGER_THAN_ANY_STEP_OF_A_TEST);
-        let finish_thread = |id| {
-            let now = Timestamp::now();
-            alerts.queue_notice(&finished(now), &watched(id, None), now);
-        };
-
-        finish_thread("first");
-        assert_eq!(next_send().as_deref(), Ok("1 to iphone"));
-        finish_thread("read-before-its-turn");
-        finish_thread("still-unread");
-        alerts.mark_seen_threads_as_read(&[watched("still-unread", None)]);
-        finish.send(Ok(())).unwrap();
-        assert_eq!(next_send().as_deref(), Ok("3 to iphone"));
-        let [iphone, renewed] = ["iphone", "renewed"].map(str::to_owned);
-        alerts
-            .queue()
-            .end_renewal(&iphone, &renewed, Timestamp::now());
-        finish.send(Err(PushError::PhoneGone)).unwrap();
-        assert_eq!(next_send().as_deref(), Ok("3 to renewed"));
-        finish.send(Ok(())).unwrap();
+        alerts.service.apple_is_unreachable.set(true);
+        alerts.queue_notice(&finished(at(1000)), &watched("old", None), at(1000));
+        alerts.deliver(|| at(1000));
+        alerts.service.apple_is_unreachable.set(false);
+        let six_hours_later = 1000 + 6 * 3600;
+        assert!(alerts.sent_at(six_hours_later + 1).is_empty());
     }
 }

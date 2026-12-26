@@ -171,13 +171,13 @@ fn watch_threads<Service: PushService + Send + Sync + 'static>(
     loop {
         let check_started = Instant::now();
         let now = Timestamp::now();
-        let mut held_until = None;
 
         match t3.read() {
-            Ok(Reading {
-                threads,
-                unknown_names,
-            }) => {
+            Ok(reading) => {
+                let Reading {
+                    threads,
+                    unknown_names,
+                } = &*reading;
                 if read_health.problem().is_some() {
                     eprintln!("T3 Code's data is readable again");
                     alerts.queue_alert_about_the_notifier(
@@ -200,8 +200,6 @@ fn watch_threads<Service: PushService + Send + Sync + 'static>(
                     alerts.queue_notice(&notice, thread, now);
                 }
                 alerts.mark_seen_threads_as_read(threads);
-                alerts.close_read_alerts_on_phones(now);
-                held_until = watch.held_until();
             }
             Err(error) => {
                 let reason = format!("{error:#}");
@@ -222,16 +220,8 @@ fn watch_threads<Service: PushService + Send + Sync + 'static>(
         }
         ensure!(!delivery.is_finished(), "alerts are no longer delivered");
         let time_to_next_check = CHECK_INTERVAL.saturating_sub(check_started.elapsed());
-        thread::sleep(match held_until {
-            Some(held_until) => time_to_next_check.min(time_until(held_until)),
-            None => time_to_next_check,
-        });
+        thread::sleep(time_to_next_check);
     }
-}
-
-fn time_until(moment: Timestamp) -> Duration {
-    let time = moment.duration_since(Timestamp::now());
-    Duration::try_from(time).unwrap_or_default()
 }
 
 fn app_answers(port: u16) -> bool {
@@ -260,10 +250,10 @@ fn print_check_report() -> Result<()> {
     };
     println!("App:       http://127.0.0.1:{} ({answers})", config.port);
     match Phones::load(config::phones_path()) {
-        Ok(Some(phones)) if !phones.all().is_empty() => {
+        Ok(Some(phones)) if !phones.ids().is_empty() => {
             println!(
                 "Phones:    {} take alerts, {} can close read ones by themselves",
-                phones.all().len(),
+                phones.ids().len(),
                 phones.ready_for_hidden_push().len()
             )
         }
@@ -281,7 +271,7 @@ fn print_check_report() -> Result<()> {
     let Reading {
         threads,
         unknown_names,
-    } = t3.read().context("T3 Code's data cannot be read")?;
+    } = &*t3.read().context("T3 Code's data cannot be read")?;
     println!("Data:      readable, {} threads watched", threads.len());
     for name in unknown_names {
         println!("Warning:   {}", unknown_name_warning(name));
