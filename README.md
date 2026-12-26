@@ -1,6 +1,6 @@
-# Beller
+# Beller: iPhone push notifications for T3 Code
 
-Push notifications from [T3 Code](https://t3.codes) on your iPhone, without a T3 Connect account.
+Get an alert when a [T3 Code](https://t3.codes) thread needs you, without a T3 Connect account.
 
 > **Beller is unofficial.** It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc. T3 Code and T3 Connect are trademarks of T3 Tools, Inc.
 
